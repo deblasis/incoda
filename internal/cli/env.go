@@ -15,8 +15,10 @@ import (
 // got its own group from v0.3.0 on.
 var startEnv = os.Environ()
 
-// startGetenv is os.Getenv against startEnv: the first entry for key wins,
-// as it does for the real environment.
+// startGetenv returns the first entry in startEnv that names key. That is
+// what os.Getenv does on Unix, but not what a child of os/exec sees: for a
+// duplicated key os/exec passes the last value, which is why
+// tripwire.InjectPath collapses duplicates rather than rewriting one entry.
 func startGetenv(key string) string {
 	for _, kv := range startEnv {
 		k, v, ok := strings.Cut(kv, "=")

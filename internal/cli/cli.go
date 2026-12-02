@@ -55,6 +55,7 @@ usage:
   incoda force-release --queue KEY [--live]
   incoda pool add NAME [--slots N] [--description TEXT] [--wait DUR]
   incoda doctor [--rebuild-registry POOL,POOL... [--wait DUR]]
+  incoda root-strays [--older-than DUR] [--sweep [--yes]] [--json]
   incoda version
 
 The queue key comes from --queue or the INCODA_QUEUE environment variable.
@@ -140,6 +141,8 @@ func Main(args []string, stdout, stderr io.Writer) int {
 		err = cmdPool(rest, stdout, stderr)
 	case "doctor":
 		err = cmdDoctor(rest, stdout, stderr)
+	case "root-strays":
+		err = cmdRootStrays(rest, stdout, stderr)
 	case "version", "--version", "-V":
 		v, c, d := versionInfo()
 		fmt.Fprintf(stdout, "incoda %s\ncommit: %s\nbuilt:  %s\n", v, c, d)
