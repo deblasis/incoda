@@ -56,13 +56,6 @@ func SetWalkFileCapForTest(n int) func() {
 	return func() { walkFileCap = old }
 }
 
-// fixedRoots returns the roots the guard watches. Tests use the hook; the
-// production path also carries notes for drives it could not identify.
-func fixedRoots() ([]string, error) {
-	roots, _, err := fixedRootsAll()
-	return roots, err
-}
-
 // fixedRootsAll returns the roots and human notes for fixed drives whose
 // volume could not be identified.
 func fixedRootsAll() ([]string, []string, error) {
