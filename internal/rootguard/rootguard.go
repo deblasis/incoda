@@ -20,12 +20,8 @@ import (
 	"github.com/deblasis/incoda/internal/tripwire"
 )
 
-// DefaultMaxAge is how old a root-strays candidate must be before --sweep
-// --yes removes it, and the default for --older-than.
-const DefaultMaxAge = 24 * time.Hour
-
 // defaultWalkFileCap bounds the tree walk. A larger candidate is reported
-// with Truncated set and is never swept.
+// with Truncated set and its counts are incomplete.
 const defaultWalkFileCap = 100_000
 
 // walkFileCap is the bound inspect applies. Tests lower it.
@@ -84,19 +80,17 @@ func fixedRootsAll() ([]string, []string, error) {
 
 // Candidate is one direct child of a drive root.
 type Candidate struct {
-	Root        string    `json:"root"`
-	Name        string    `json:"name"`
-	Path        string    `json:"path"`
-	Dir         bool      `json:"dir"`
-	Size        int64     `json:"size"`
-	Files       int       `json:"files"`
-	Newest      time.Time `json:"newest"`
-	Removed     bool      `json:"removed"`
-	WouldRemove bool      `json:"would_remove"`
-	Truncated   bool      `json:"truncated,omitempty"`
-	Unreadable  bool      `json:"unreadable,omitempty"`
-	Skipped     int       `json:"skipped,omitempty"`
-	Error       string    `json:"error,omitempty"`
+	Root       string    `json:"root"`
+	Name       string    `json:"name"`
+	Path       string    `json:"path"`
+	Dir        bool      `json:"dir"`
+	Size       int64     `json:"size"`
+	Files      int       `json:"files"`
+	Newest     time.Time `json:"newest"`
+	Truncated  bool      `json:"truncated,omitempty"`
+	Unreadable bool      `json:"unreadable,omitempty"`
+	Skipped    int       `json:"skipped,omitempty"`
+	Error      string    `json:"error,omitempty"`
 }
 
 // ScanError reports roots that could not be read. Callers keep the
@@ -290,101 +284,6 @@ func Scan(roots []string) ([]Candidate, error) {
 	return out, nil
 }
 
-// SweepResult is what a sweep did: the entries it removed, and the entries
-// it did not remove because they could not be measured or renamed.
-type SweepResult struct {
-	Removed []Candidate
-	Skipped []Candidate
-}
-
-// Sweep removes the candidates whose newest file and directory timestamps
-// are at least olderThan old. A candidate must still be a direct child of
-// its root with a stray name, and it is inspected again immediately before
-// removal. A truncated or uninspectable candidate is never removed. Removal
-// first renames the entry to a sibling `<name>.incoda-sweep-<pid>`; that
-// rename is atomic, so a failed purge cannot leave a half-deleted tree under
-// the stray's original name.
-func Sweep(cands []Candidate, olderThan time.Duration, now time.Time) (SweepResult, error) {
-	var res SweepResult
-	var errs []error
-	for _, c := range cands {
-		info, ok, _ := removable(c, olderThan, now)
-		info.Root, info.Name = c.Root, c.Name
-		if !ok {
-			if info.Unreadable || info.Error != "" || info.Truncated {
-				res.Skipped = append(res.Skipped, info)
-			}
-			continue
-		}
-		moved := fmt.Sprintf("%s.incoda-sweep-%d", c.Path, os.Getpid())
-		if err := os.Rename(c.Path, moved); err != nil {
-			c.Error = fmt.Sprintf("rename to %s: %v", moved, err)
-			res.Skipped = append(res.Skipped, c)
-			errs = append(errs, fmt.Errorf("%s: %w", textsafe.Escape(c.Path), err))
-			continue
-		}
-		if afterRename != nil {
-			afterRename(moved)
-		}
-		c = info
-		c.Removed = true
-		c.Size, c.Files, c.Newest = info.Size, info.Files, info.Newest
-		if err := os.RemoveAll(moved); err != nil {
-			c.Error = fmt.Sprintf("removal incomplete at %s: %v", moved, err)
-			errs = append(errs, fmt.Errorf("%s: %w", textsafe.Escape(moved), err))
-		}
-		res.Removed = append(res.Removed, c)
-	}
-	return res, errors.Join(errs...)
-}
-
-// afterRename runs between the atomic rename and the purge. Tests use it to
-// hold a file open the way another program would during a real sweep.
-var afterRename func(moved string)
-
-// RemovableDetail is Removable with the fresh inspection: the returned
-// candidate reflects what a sweep would decide on now, so a caller can clear
-// a scan-time error that no longer applies.
-func RemovableDetail(c Candidate, olderThan time.Duration, now time.Time) (Candidate, bool) {
-	info, ok, _ := removable(c, olderThan, now)
-	return info, ok
-}
-
-// Removable reports whether Sweep would remove c at now. It re-inspects the
-// path, and a truncated candidate is not removable.
-func Removable(c Candidate, olderThan time.Duration, now time.Time) bool {
-	_, ok, _ := removable(c, olderThan, now)
-	return ok
-}
-
-func removable(c Candidate, olderThan time.Duration, now time.Time) (Candidate, bool, string) {
-	if c.Root == "" || c.Name == "" || c.Path == "" {
-		return c, false, "not a direct child"
-	}
-	if filepath.Base(c.Path) != c.Name || !sameDir(filepath.Dir(c.Path), c.Root) {
-		return c, false, "not a direct child"
-	}
-	if !LooksStray(c.Name) {
-		return c, false, "not a stray name"
-	}
-	info, err := inspectPath(c.Path)
-	if err != nil {
-		c.Unreadable = true
-		c.Error = err.Error()
-		return c, false, "cannot measure"
-	}
-	if info.Truncated {
-		return info, false, "too large to verify"
-	}
-	if info.Unreadable || info.Skipped > 0 {
-		return info, false, "cannot measure every entry"
-	}
-	if !oldEnough(c.Path, info.Newest, now, olderThan) {
-		return info, false, "younger than threshold"
-	}
-	return info, true, ""
-}
-
 // LooksStray is the name rule the inventories used: one ASCII letter, or a
 // directory name that Unix tooling resolves against a drive root by mistake.
 func LooksStray(name string) bool {
@@ -402,10 +301,6 @@ func LooksStray(name string) bool {
 // foldName folds the names Windows already compares without case.
 func foldName(s string) string { return strings.ToLower(s) }
 
-func sameDir(a, b string) bool {
-	return filepath.Clean(a) == filepath.Clean(b)
-}
-
 func sortedRoots(m map[string]map[string]bool) []string {
 	out := make([]string, 0, len(m))
 	for root := range m {
@@ -413,30 +308,6 @@ func sortedRoots(m map[string]map[string]bool) []string {
 	}
 	sort.Strings(out)
 	return out
-}
-
-// oldEnough reports whether a candidate may be removed: the newest file is
-// at least age old, a directory's own modification time is too, and, when
-// the platform reports one, a directory's creation time is too. The creation
-// check keeps a directory made moments ago even if its timestamps were
-// preserved from elsewhere.
-func oldEnough(path string, newest, now time.Time, age time.Duration) bool {
-	if now.Sub(newest) < age {
-		return false
-	}
-	fi, err := os.Lstat(path)
-	if err != nil {
-		return false
-	}
-	if fi.IsDir() {
-		if now.Sub(fi.ModTime()) < age {
-			return false
-		}
-		if created, ok := creationTime(fi); ok && now.Sub(created) < age {
-			return false
-		}
-	}
-	return true
 }
 
 // childNames returns the case-folded names of the direct children of root.

@@ -126,8 +126,7 @@ resolver. Native `CreateProcess` search (including `PATHEXT`), `cmd.exe` and
 PowerShell builtins, and library calls do not use that resolver, so they never
 reach a shim. In this environment `type -t mkdir` and `type -t ls` both print
 `builtin`, because the shell implements the applet itself. Use the
-[root guard](#root-guard) for drive-root detection; deletion is
-`incoda root-strays --sweep --yes`.
+[root guard](#root-guard) for drive-root detection; removal is yours.
 
 A repository can declare shims in `.incoda-tripwires.toml` at its root. They
 are for external commands that must not do one specific thing, such as an
@@ -228,8 +227,8 @@ The following never reach the shim:
 The root guard is the detection point for directories created directly under
 a Windows drive root. It looks at the file system after a run instead of at
 `PATH`, so it sees a shell builtin, a library call and a native tool alike.
-It is inert on every other platform, and it never deletes anything. The
-deletion point is `incoda root-strays --sweep --yes`.
+It is inert on every other platform, and it never deletes anything. Removing
+an entry is the operator's decision.
 
 The table lives in the same `.incoda-tripwires.toml`, is covered by the same
 trust opt-in, and is ignored with the rest of an untrusted manifest:
@@ -258,24 +257,16 @@ cannot be read is named at the snapshot if it cannot be read then, and again
 at check if it became unreadable. A fixed drive whose volume cannot be
 identified is named and not watched. None of these failures stops the run.
 
-`incoda root-strays [--older-than DUR] [--sweep [--yes]] [--json]` is the
-standalone cleaner. It lists the direct children of the fixed roots whose
-name is a single ASCII letter or one of `tmp`, `mnt`, `home`, `usr`, `var`,
-`opt`, `etc`, `proc`, `dev`, `sys`, with size, file count and newest file
-time. It reads only by default. `--sweep` without `--yes` prints the same
-list with `would remove`, `kept` or `kept (too large to verify)`, and names
-entries it cannot measure as warnings. `--sweep --yes` removes entries older
-than `--older-than` (default `24h`) after checking the newest file, the
-directory modification time and, on Windows, the directory creation time.
-`--sweep --yes` refuses a threshold of zero; so does a dry run with
-`--sweep`. A tree larger than 100,000
-entries is listed as truncated and never removed. The cap counts files and
-directories, so `files=` can be below 100,000 on a truncated entry. `--json`
-emits `{"candidates": [...], "warnings": [...]}`.
-Every candidate carries `removed` and `would_remove`; warnings carry roots
-that failed to scan, points that could not be measured, and truncated walks.
-The command ignores `[root_guard].allow`; allow applies to `run` only.
-If no root can be read, or a sweep fails, it exits 122.
+`incoda root-strays [--json]` lists the direct children of the fixed roots
+whose name is a single ASCII letter or one of `tmp`, `mnt`, `home`, `usr`,
+`var`, `opt`, `etc`, `proc`, `dev`, `sys`, with size, file count and newest
+file time. It is read-only: removal is yours. A tree larger than 100,000
+entries is listed as truncated; an entry that cannot be measured is named as
+a warning. The cap counts files and directories, so `files=` can be below
+100,000 on a truncated entry. `--json` emits
+`{"candidates": [...], "warnings": [...]}`. The command ignores
+`[root_guard].allow`; allow applies to `run` only. If no root can be read it
+exits 122.
 
 ### What it does not catch
 
@@ -283,16 +274,7 @@ If no root can be read, or a sweep fails, it exits 122.
   existing `C:\tmp`, are invisible.
 - A name created and removed again inside the window.
 - A pre-existing directory renamed or moved onto a root. The name is new, so
-  `run` reports it; `run` never deletes it. `root-strays --sweep --yes`
-  lists it first and can remove it when its timestamps are old.
-  `--sweep --yes` cannot distinguish a moved-in directory from one created
-  there; the dry run and `--yes` are the only gates, and creation time does
-  not help because a rename preserves it.
-- A moved-in file. Only directories get the creation-time check, so a
-  pre-existing file moved onto a root is removed on its modification time
-  alone.
-- A partial purge leaves `<name>.incoda-sweep-<pid>` at the root. That name
-  is not listed by `root-strays`; the error names the path.
+  `run` reports it.
 - A case-only rename. Snapshot and allow names are folded.
 - A drive attached after the snapshot. It is warned about, not watched.
 - A process that escapes the job and writes after `Check`, and a hard-killed
@@ -319,7 +301,7 @@ for them.
 | `incoda answer --queue KEY --pid N --text TEXT [--owner WHO] [--raw] [--wait 10s]` | Type a reply at a pty job that reported itself `blocked` over OSC 7501 (kind `question`, `permission` or `auth`): the text is delivered to the job's console input, echo-free, and a carriage return completes it unless `--raw`. Only the job's own owner may answer, and only while the job's own record says blocked — the run enforces both against the live ticket and refuses with a named reason. Delivered exits `0`, a refusal `120`, an answer no run took in time `126`. The job's log never shows what was typed. |
 | `incoda force-release --queue KEY [--live]` | Delete a queue's tickets. Refuses while live participants exist unless `--live`. You almost never need this. |
 | `incoda pool add NAME [--slots N] [--description TEXT] [--wait DUR]` | Register one new machine-wide pool and say what changed. Takes `machine.lock`, writes `machine.json` by temp file and rename, and touches no other pool or lane (the generation counter goes up by one). Refuses a name that is invalid or already a pool (`pool-exists`, exit `120`), and a lane of that name that links pools or has a live job (`kind-busy`). `--slots` and `--description` set the pool's `config.json` first, so a crash in between leaves a plain lane and the same command can be rerun. Logs `event=pool-add` to the pool's `lane.log`. |
-| `incoda root-strays [--older-than DUR] [--sweep [--yes]] [--json]` | List direct children of the fixed drive roots whose name is a single ASCII letter or `tmp`, `mnt`, `home`, `usr`, `var`, `opt`, `etc`, `proc`, `dev` or `sys`, with size, file count and newest file time. Reads only by default. `--sweep` without `--yes` prints `would remove`, `kept` or `kept (too large to verify)`, and names entries it cannot measure as warnings. `--sweep --yes` removes only entries older than `--older-than` (default `24h`); a tree over 100,000 entries is reported truncated and kept. `--json` emits candidates plus warnings, with `removed` and `would_remove` on every candidate. |
+| `incoda root-strays [--json]` | List (read-only) direct children of the fixed drive roots whose name is a single ASCII letter or `tmp`, `mnt`, `home`, `usr`, `var`, `opt`, `etc`, `proc`, `dev` or `sys`, with size, file count and newest file time. It never removes anything. |
 | `incoda doctor [--rebuild-registry POOL,POOL... [--wait DUR]]` | State directory, `INCODA_DIR` warning, writability, and a real locking probe that fails loudly on filesystems that do not enforce locks. `--rebuild-registry` rewrites the machine registry after one was lost or damaged, holding every lane still while it checks. |
 
 `run` passes the child's own exit code through unchanged. Lane-level failures

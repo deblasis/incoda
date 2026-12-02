@@ -55,7 +55,7 @@ usage:
   incoda force-release --queue KEY [--live]
   incoda pool add NAME [--slots N] [--description TEXT] [--wait DUR]
   incoda doctor [--rebuild-registry POOL,POOL... [--wait DUR]]
-  incoda root-strays [--older-than DUR] [--sweep [--yes]] [--json]
+  incoda root-strays [--json]
   incoda version
 
 The queue key comes from --queue or the INCODA_QUEUE environment variable.
