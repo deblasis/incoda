@@ -10,12 +10,9 @@ import (
 	"time"
 )
 
-// An open handle must stop a sweep before anything is renamed: the tree
-// stays whole under its own name and is reported kept.
-
 // One entry that ReadDir lists but Lstat cannot stat, such as a trailing-dot
 // name from a Go cache, must not discard the measurement. The counts made
-// before it are kept, the entry is named, and the tree is never swept.
+// before it are kept, the entry is named, and the tree is reported unreadable.
 func TestScanKeepsTreeWithUnstatableEntry(t *testing.T) {
 	root := t.TempDir()
 	dir := filepath.Join(root, "d")

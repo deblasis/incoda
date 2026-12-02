@@ -287,6 +287,3 @@ func TestCmdRootStraysJSONEmpty(t *testing.T) {
 		t.Fatalf("empty scan emitted %q, want an empty candidates array", out.String())
 	}
 }
-
-// A scan-time error that no longer applies must not survive the dry run:
-// the fresh measurement decides, and no stale warning is printed.

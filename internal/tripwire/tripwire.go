@@ -31,8 +31,8 @@ type Manifest struct {
 
 // RootGuard is the [root_guard] table. Enabled is false unless the manifest
 // says otherwise. Allow lists names that may be created directly under a
-// drive root. The guard only reports; deletion is `incoda root-strays
-// --sweep --yes`.
+// drive root. The guard only reports; removing an entry is the operator's
+// decision.
 type RootGuard struct {
 	Enabled bool
 	Allow   []string

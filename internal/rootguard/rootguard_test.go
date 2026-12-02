@@ -394,18 +394,6 @@ func TestWalkCapCountsDirectories(t *testing.T) {
 	}
 }
 
-// A forged candidate whose Name is a stray but whose Path points at a
-// non-stray sibling must not be removed.
-
-// A path that stops being measurable between scan and sweep is skipped
-// visibly, never removed with stale counts.
-
-// A candidate with an unmeasured entry, or with no identity at all, is not
-// removable even when its re-inspection succeeds.
-
-// A candidate unreadable at scan but measurable at sweep is removed with
-// fresh state: the stale error and unreadable flag are gone.
-
 // A snapshot enumeration failure is named as such; the roots found at check
 // time are not claimed to have appeared.
 func TestGuardNamesSnapshotEnumerationFailure(t *testing.T) {

@@ -1,8 +1,7 @@
 // Package rootguard watches the direct children of the fixed drive roots on
 // Windows. A run snapshots the names before it takes a lane, compares them
 // after the command returns, and reports the names that appeared. The
-// standalone command lists and sweeps lookalike children without the
-// manifest.
+// standalone command lists lookalike children without the manifest.
 package rootguard
 
 import (
@@ -354,7 +353,7 @@ func inspect(path string) (Candidate, error) {
 // walk measures the subtree under dir into c. It stops at walkFileCap and
 // marks the candidate Truncated. An entry it cannot stat or read, such as a
 // trailing-dot name, is counted in Skipped and named in Error: it may be
-// newer than anything measured, so the candidate is never swept. The
+// newer than anything measured, so the candidate is reported unreadable. The
 // measurements gathered before it are kept.
 func walk(dir string, c *Candidate, visited *int) {
 	entries, err := os.ReadDir(dir)
