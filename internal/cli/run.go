@@ -55,6 +55,7 @@ func cmdRun(args []string, _, stderr io.Writer) error {
 	poll := fs.Duration("poll", 500*time.Millisecond, "how often to re-check position while queued")
 	quiet := fs.Bool("quiet", false, "suppress lane chatter on stderr")
 	noColor := fs.Bool("no-color", false, "never emit ANSI color, even on a terminal (the NO_COLOR environment variable does the same)")
+	trustTripwires := fs.Bool("trust-tripwires", trustTripwiresFromEnv(), "read and apply .incoda-tripwires.toml from the repository root; the manifest is executable repository content, so enable it only for repositories you trust (INCODA_TRUST_TRIPWIRES=1 is the environment fallback)")
 	wait := &waitValue{d: 30 * time.Minute}
 	fs.Var(wait, "wait", "max time to queue: a Go duration (30m) or bare seconds (1800); 0 fails immediately, negative waits forever")
 	maxRun := &limitValue{}
@@ -68,7 +69,7 @@ func cmdRun(args []string, _, stderr io.Writer) error {
 		"run the job inside a Windows pseudo-console (ConPTY): the job sees a TTY, so it may colour its output, draw progress bars, or wait on a prompt where the pipe path would have failed fast; its merged output is teed to a per-job file readable live with `incoda attach --queue KEY --pid N`. Default ON on Windows; --pty=false runs the job on pipes")
 
 	fs.Usage = func() {
-		fmt.Fprintf(stderr, "usage: incoda run --queue KEY[,KEY...] [--pool P,P] [--slots N] [--exclusive] [--max-cpu PCT] [--idle-for DUR] [--max-run DUR] [--stall DUR] [--wait DUR] [--reason TEXT] [--owner WHO] [--pty=false] [--] <cmd...>\n\n")
+		fmt.Fprintf(stderr, "usage: incoda run --queue KEY[,KEY...] [--pool P,P] [--slots N] [--exclusive] [--max-cpu PCT] [--idle-for DUR] [--max-run DUR] [--stall DUR] [--wait DUR] [--reason TEXT] [--owner WHO] [--pty=false] [--trust-tripwires] [--] <cmd...>\n\n")
 		fmt.Fprintf(stderr, "Runs without --max-cpu bypass the load gate entirely; a gated run shares its --wait budget between queueing and waiting for idle (expiry exits 121).\n")
 		fmt.Fprintf(stderr, "A job ended by --max-run exits 131 and one ended by --stall exits 132; the release line in lane.log records which limit fired.\n\n")
 		fs.PrintDefaults()
@@ -163,6 +164,34 @@ func cmdRun(args []string, _, stderr io.Writer) error {
 	pass := inherited.PassKeys()
 	live := inherited.LiveKeys()
 	here, _ := os.Getwd()
+	shimDir := ""
+	if here != "" {
+		m, shims, skipped, perr := prepareTripwires(here, *trustTripwires)
+		if perr != nil {
+			return exitWith(ExitUsage, "tripwire manifest: %s", textsafe.Escape(perr.Error()))
+		}
+		if skipped != "" {
+			fmt.Fprintln(stderr, manifestSkipNotice(skipped))
+		}
+		if shims != nil {
+			defer shims.Cleanup()
+			shimDir = shims.Dir
+		}
+		if m != nil {
+			// The snapshot is taken here, before the plan is made and
+			// before any lane is enrolled, so the guard covers every
+			// lane of the run rather than only its last one. The window
+			// therefore includes any --wait queue period. Check runs on
+			// every return path below and only reports.
+			guard := rootGuardNew(m.RootGuard)
+			if guard != nil {
+				defer guard.Check(stderr)
+			}
+		}
+	}
+	// Both the pipe and the PTY spawn use one builder, so the shim
+	// directory cannot be wired into one path and not the other.
+	childEnv := func(env string) []string { return runChildEnv(env, shimDir) }
 	req := runplan.Request{
 		Named: keys, Slots: *slots, Exclusive: *exclusive, Reason: *reason, Held: pass,
 		Fix:       fixline.Run{Flags: carriedFlags(fs, wait), Argv: argv, Dir: here, Here: here},
@@ -572,7 +601,7 @@ func cmdRun(args []string, _, stderr io.Writer) error {
 				fmt.Fprintf(stderr, "%s %s\n", p.Dim("incoda:"), p.Yellow(msg))
 			})
 			res, runErr := child.Run(argv, os.Stdin, os.Stdout, os.Stderr, ownGate.Done(), child.Options{
-				Env:      childEnv(startEnv, held.Format(inherited.L)),
+				Env:      childEnv(held.Format(inherited.L)),
 				OwnGroup: len(inherited.L) == 0,
 				PTY:      ptyOptions(ptyOn, os.Stdout, nil, nil),
 				Probe:    ownProbe,
@@ -934,7 +963,7 @@ func cmdRun(args []string, _, stderr io.Writer) error {
 		own = append(own, held.Entry{Key: pt.key, Ticket: pt.en.Name()})
 	}
 	res, runErr := child.Run(argv, os.Stdin, os.Stdout, os.Stderr, stopGate.Done(), child.Options{
-		Env:      childEnv(startEnv, held.Format(held.Merge(inherited.L, own))),
+		Env:      childEnv(held.Format(held.Merge(inherited.L, own))),
 		OwnGroup: len(inherited.L) == 0,
 		PTY:      ptyOptions(ptyOn, tee, jobClosers, answerDoor),
 		Probe:    probe,

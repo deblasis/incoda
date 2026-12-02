@@ -119,11 +119,179 @@ State lives in one place per user (`%LOCALAPPDATA%\incoda` on Windows,
 `~/Library/Application Support/incoda` on macOS, `$XDG_STATE_HOME/incoda` on
 Linux) and nothing is ever resolved from the working directory.
 
+## PATH tripwires
+
+PATH shims are best effort. They are reached only by a POSIX-style `PATH`
+resolver. Native `CreateProcess` search (including `PATHEXT`), `cmd.exe` and
+PowerShell builtins, and library calls do not use that resolver, so they never
+reach a shim. In this environment `type -t mkdir` and `type -t ls` both print
+`builtin`, because the shell implements the applet itself. Use the
+[root guard](#root-guard) for drive-root detection; removal is yours.
+
+A repository can declare shims in `.incoda-tripwires.toml` at its root. They
+are for external commands that must not do one specific thing, such as an
+external `mkdir` invoked by name.
+
+**The manifest is executable repository content.** A `body` becomes a script
+on the child's `PATH`; a `path` copies a repository file there,
+and a shim runs whenever a child resolves its name. A repository you do not
+control can use the manifest to run code under the name of a command your
+child calls. `incoda run` therefore ignores the manifest unless the run opts
+in:
+
+- `--trust-tripwires` trusts the manifest for that one run.
+- `INCODA_TRUST_TRIPWIRES=1` in the environment does the same for every run
+  started with it. `--trust-tripwires=false` overrides the environment.
+
+Without an opt-in a manifest at the root is not opened, and `run` prints one
+stderr line naming the flag. With an opt-in it reads the manifest before it
+takes a lane. A malformed manifest refuses the run with exit `120`: a
+tripwire that silently disappears is worse than a refusal.
+
+```toml
+[[shim]]
+name = "mkdir"                 # the executable name on PATH
+os = ["windows"]               # GOOS values, or "unix"; omitted means all
+path = "tripwires/mkdir.sh"    # repo-relative script; or body = "..."
+allow = []                     # names exempt from the tmp/single-letter rule
+exec = "/usr/bin/mkdir"        # the real command the shim hands off to
+```
+
+`path` and `body` are alternatives; a `path` must resolve inside the
+repository. `exec` may be empty, or must be an absolute path in POSIX form
+(`/usr/bin/mkdir`, the form Git Bash uses) or Windows drive form
+(`C:\...`); a relative value is refused when the manifest is parsed. `os`
+entries are GOOS names or `unix`; omitting `os` applies the shim on every
+platform.
+
+A name is one path component of letters, digits, `_` and `-`. A dot anywhere
+in a name is refused by that rule. On Windows, two names that differ only in
+case are refused, because both would write the same file. The parser
+accepts `[[shim]]` as the exact table line and double-quoted strings with the
+TOML escapes `\b \t \n \f \r \" \\ \uXXXX \UXXXXXXXX`. It refuses `\xNN`,
+octal, `\a`, `\v` and multiline values. String arrays are single-line, and `#`
+starts a comment.
+
+The repository root is the nearest ancestor of the working directory with a
+`.git` entry. Outside a repository it is the working directory. A manifest
+below the root is not read. The manifest itself must be a regular file inside
+that root: a symlink is refused rather than followed, and so is a resolved
+path outside the root.
+
+When at least one entry applies to the current platform, `run` creates a
+private directory under the system temporary directory, writes each shim
+there with mode `0755`, and writes two companion files beside it:
+`NAME.allow` (one allowlist name per line) and `NAME.exec` (the hand-off
+target).
+
+`run` prepends that directory to the child's `PATH` after the lane
+environment is built. Duplicate `PATH` entries are collapsed to one entry
+holding the last value before the directory is prepended, matching the value
+`os/exec` gives the child. The directory is removed on every return and on a
+panic in `cmdRun`'s goroutine, but not on `TerminateProcess` or a hard kill. A
+child that outlives the run keeps a `PATH` whose first entry has been
+deleted. When no manifest is opted in, or when no entry matches the
+platform, nothing is created and the child gets exactly the environment it
+got before.
+
+The shim decides what to do with `NAME.allow` and `NAME.exec`; `incoda` only
+supplies the data. A shim exits non-zero itself when it trips; `incoda` passes
+that code through like any other child status. `deblasis/infra` keeps this
+machinery available for names an external command actually resolves, and uses
+the root guard below for drive-root pollution.
+
+This is not process-creation interception. A shim is reached only when a
+child of the run resolves the command through a POSIX-style `PATH` resolver.
+The following never reach the shim:
+
+- an absolute path or a path with a directory component, such as
+  `/usr/bin/mkdir` or `C:\Program Files\Git\usr\bin\mkdir.exe`;
+- a child started by native `CreateProcess` search (including `PATHEXT`), or
+  any library call that does not resolve an executable through `PATH`;
+- a `.exe` name is refused when the manifest is parsed: the name rule has no
+  dot, so a `.exe` shim cannot be declared and no `.exe` copy is
+  materialised. A script reached through an `.exe` name fails to start
+  (`bad interpreter`, exit `126`) or, through `PATH`, is not found or
+  resolves to the real binary later;
+- `cmd.exe` and PowerShell builtins (`mkdir`, `md`, `New-Item`), which do not
+  search `PATH`;
+- the command on the run's own line: `incoda run --queue build -- mkdir ...`
+  resolves `mkdir` from incoda's environment before the shim directory is
+  added, so incoda starts the real binary. A script or another child started
+  by the run resolves through the injected `PATH`;
+- a child that outlives the run: the shim directory is deleted when `run`
+  returns, so commands it starts later do not find the shim.
+
+## Root guard
+
+The root guard is the detection point for directories created directly under
+a Windows drive root. It looks at the file system after a run instead of at
+`PATH`, so it sees a shell builtin, a library call and a native tool alike.
+It is inert on every other platform, and it never deletes anything. Removing
+an entry is the operator's decision.
+
+The table lives in the same `.incoda-tripwires.toml`, is covered by the same
+trust opt-in, and is ignored with the rest of an untrusted manifest:
+
+```toml
+[root_guard]
+enabled = true        # default false
+allow = []            # names permitted as direct children of a drive root
+```
+
+Unknown keys are refused, as they are for `[[shim]]`, and a malformed
+manifest refuses the run with exit `120`. `mode` is not a key; the guard
+only reports.
+
+When the table is enabled and the manifest is trusted, `incoda run`
+snapshots the direct children of every fixed drive root, except subst
+mappings and volumes whose device name cannot be identified or read, before
+it takes a lane, then compares the names after the command returns. The window starts
+before lane acquisition, so a `--wait` queue period is included. A name that
+was not in the snapshot and is not in `allow` is reported as one stderr line.
+Snapshot names are folded for case, so a case-only rename is not a stray.
+Report mode changes nothing and the run keeps its own exit code.
+
+A root attached after the snapshot is named once and not watched. A root that
+cannot be read is named at the snapshot if it cannot be read then, and again
+at check if it became unreadable. A fixed drive whose volume cannot be
+identified is named and not watched. None of these failures stops the run.
+
+`incoda root-strays [--json]` lists the direct children of the fixed roots
+whose name is a single ASCII letter or one of `tmp`, `mnt`, `home`, `usr`,
+`var`, `opt`, `etc`, `proc`, `dev`, `sys`, with size, file count and newest
+file time. It is read-only: removal is yours. A tree larger than 100,000
+entries is listed as truncated; an entry that cannot be measured is named as
+a warning. The cap counts files and directories, so `files=` can be below
+100,000 on a truncated entry. `--json` emits
+`{"candidates": [...], "warnings": [...]}`. The command ignores
+`[root_guard].allow`; allow applies to `run` only. If no root can be read it
+exits 122.
+
+### What it does not catch
+
+- A new name only. Writes into a name present at the snapshot, such as an
+  existing `C:\tmp`, are invisible.
+- A name created and removed again inside the window.
+- A pre-existing directory renamed or moved onto a root. The name is new, so
+  `run` reports it.
+- A case-only rename. Snapshot and allow names are folded.
+- A drive attached after the snapshot. It is warned about, not watched.
+- A process that escapes the job and writes after `Check`, and a hard-killed
+  run, which reaches no `Check`.
+- Removable and remote drives. They are excluded from the roots.
+- `root-strays` does not consult `[root_guard].allow`.
+
+The `mkdir` shim in `deblasis/infra` was removed when this guard landed: the
+shell builtin and the library calls that produced `D:/tmp`, `D:/c` and
+`D:/usr` never resolved `mkdir` through `PATH`, so the shim could not fire
+for them.
+
 ## Commands
 
 | Command | What it does |
 |---|---|
-| `incoda run --queue KEY[,KEY...] [--pool P,P] [--slots N] [--exclusive] [--max-cpu PCT] [--idle-for DUR] [--max-run DUR] [--stall DUR] [--wait DUR] [--reason TEXT] [--owner WHO] [--pty=false] -- <cmd...>` | Acquire a slot on every key named, run the command, release on every exit path. `--pool` takes a subset of the key's linked pools for this run only. `--wait` takes a Go duration (`30m`) or bare seconds (`1800`); `0` fails fast, negative waits forever, default `30m`, and one budget covers the whole list. `--owner` (or `INCODA_OWNER`) names the session or worktree that queued the job. `--pty`/`--pty=false` choose console or pipes per job; on Windows the default is a pseudo-console (see [PTY jobs](#pty-jobs)). A gated run starts only after whole-machine CPU% stays below `PCT` for `DUR` (advisory, shares `--wait`, exit `121` on expiry; runs without the flags bypass the gate). `--max-run DUR` kills the job once it has held the lane for `DUR`, and `--stall DUR` kills it when its whole process tree has used no CPU time for `DUR` (see [Run limits](#run-limits)). |
+| `incoda run --queue KEY[,KEY...] [--pool P,P] [--slots N] [--exclusive] [--max-cpu PCT] [--idle-for DUR] [--max-run DUR] [--stall DUR] [--wait DUR] [--reason TEXT] [--owner WHO] [--pty=false] [--trust-tripwires] -- <cmd...>` | Acquire a slot on every key named, run the command, release on every exit path. `--pool` takes a subset of the key's linked pools for this run only. `--wait` takes a Go duration (`30m`) or bare seconds (`1800`); `0` fails fast, negative waits forever, default `30m`, and one budget covers the whole list. `--owner` (or `INCODA_OWNER`) names the session or worktree that queued the job. `--pty`/`--pty=false` choose console or pipes per job; on Windows the default is a pseudo-console (see [PTY jobs](#pty-jobs)). `--trust-tripwires` opts this run in to the repository's [PATH tripwires](#path-tripwires); without it the manifest is not read. A gated run starts only after whole-machine CPU% stays below `PCT` for `DUR` (advisory, shares `--wait`, exit `121` on expiry; runs without the flags bypass the gate). `--max-run DUR` kills the job once it has held the lane for `DUR`, and `--stall DUR` kills it when its whole process tree has used no CPU time for `DUR` (see [Run limits](#run-limits)). |
 | `incoda config KEY [--slots N] [--description TEXT] [--require-reason] [--close MSG \| --open] [--pool P,P [--replace] \| --add-pool P,P \| --remove-pool P,P \| --unlink] [--quiet-machine[=false]] [--max-run DUR] [--stall DUR] [--wait DUR]` | Show or set a queue's standing configuration: default slots, a description for `status` and `watch`, whether a run must carry `--reason`, a closing message that refuses every run, the link to the machine-wide pools the key's jobs take, and the default `--max-run` and `--stall` its runs take (`0` clears one). |
 | `incoda status [--queue KEY] [--all] [--json]` | Holders and waiters in arrival order, with pid, elapsed time, command, working directory and reason. A `🖥️` marks every pty-mode job; a job's own OSC 7501 status badges that mark with its state as a glyph and its progress (`🖥️ 🔄 40%`), its message ending the line — except `done`, which is believed only once the run's process is gone. A holder that asked for the queue alone and whose ticket is readable shows `(exclusive)`, and `--json` carries `exclusive_holder: true` for that queue; the field is absent when false, and `effective_slots` is still the queue's width. A ticket whose payload cannot be read is listed under `holders` with `holding: false` and its `payload_error`, printed as `UNREADABLE` and counted against the lane without a started slot; the header counts started holders and names unreadable tickets next to the fraction. `--json` is a stable, versioned schema for scripts. |
 | `incoda watch [--queue KEY] [--interval 2s] [--once \| --plain]` | The live screen. With no key, an overview of every queue: state, holders, waiters, oldest wait, what each guards, and the memory gauge; click or enter opens a queue, `k` kills the selected job after asking for a reason, `K` forces. Pty jobs carry a `🖥️`; `enter` on one streams its captured output live in a fixed window (scroll with the arrows, PgUp/PgDn and Home; End follows the tail), ends by itself when the job does and shows the exit code it recorded — viewing is open to everyone. Mouse: click to select, double-click to open, wheel to move. `--queue` opens one queue directly. On a pipe, or with `--once` or `--plain`, it repaints the plain `status` text instead. |
@@ -133,6 +301,7 @@ Linux) and nothing is ever resolved from the working directory.
 | `incoda answer --queue KEY --pid N --text TEXT [--owner WHO] [--raw] [--wait 10s]` | Type a reply at a pty job that reported itself `blocked` over OSC 7501 (kind `question`, `permission` or `auth`): the text is delivered to the job's console input, echo-free, and a carriage return completes it unless `--raw`. Only the job's own owner may answer, and only while the job's own record says blocked — the run enforces both against the live ticket and refuses with a named reason. Delivered exits `0`, a refusal `120`, an answer no run took in time `126`. The job's log never shows what was typed. |
 | `incoda force-release --queue KEY [--live]` | Delete a queue's tickets. Refuses while live participants exist unless `--live`. You almost never need this. |
 | `incoda pool add NAME [--slots N] [--description TEXT] [--wait DUR]` | Register one new machine-wide pool and say what changed. Takes `machine.lock`, writes `machine.json` by temp file and rename, and touches no other pool or lane (the generation counter goes up by one). Refuses a name that is invalid or already a pool (`pool-exists`, exit `120`), and a lane of that name that links pools or has a live job (`kind-busy`). `--slots` and `--description` set the pool's `config.json` first, so a crash in between leaves a plain lane and the same command can be rerun. Logs `event=pool-add` to the pool's `lane.log`. |
+| `incoda root-strays [--json]` | List (read-only) direct children of the fixed drive roots whose name is a single ASCII letter or `tmp`, `mnt`, `home`, `usr`, `var`, `opt`, `etc`, `proc`, `dev` or `sys`, with size, file count and newest file time. It never removes anything. |
 | `incoda doctor [--rebuild-registry POOL,POOL... [--wait DUR]]` | State directory, `INCODA_DIR` warning, writability, and a real locking probe that fails loudly on filesystems that do not enforce locks. `--rebuild-registry` rewrites the machine registry after one was lost or damaged, holding every lane still while it checks. |
 
 `run` passes the child's own exit code through unchanged. Lane-level failures

@@ -10,8 +10,41 @@ import (
 
 // StateDir resolves the machine-local, per-user directory that holds every
 // queue's state. Resolution order is INCODA_DIR, then the platform's
-// conventional per-user state location.
+// conventional per-user state location. A volume-root path that survives
+// absolute resolution is refused: the state housekeeping owns
+// `<state>/strays` and `<state>/queues`, so a state dir at `D:\` would
+// operate on the drive root itself. Device-path and reparse-point aliases
+// are not resolved; they fail closed before any state write.
 func StateDir() (string, error) {
+	dir, err := resolveStateDir()
+	if err != nil {
+		return "", err
+	}
+	abs, err := filepath.Abs(dir)
+	if err != nil {
+		return "", err
+	}
+	dir = filepath.Clean(abs)
+	if isVolumeRoot(dir) {
+		return "", fmt.Errorf("refusing %s as a state directory: it is a volume root; set INCODA_DIR to a dedicated directory", dir)
+	}
+	return dir, nil
+}
+
+func isVolumeRoot(dir string) bool {
+	d := filepath.Clean(dir)
+	if runtime.GOOS == "windows" {
+		if len(d) == 2 && d[1] == ':' {
+			return true
+		}
+		if len(d) == 3 && d[1] == ':' && (d[2] == '\\' || d[2] == '/') {
+			return true
+		}
+	}
+	return filepath.Dir(d) == d
+}
+
+func resolveStateDir() (string, error) {
 	if d := strings.TrimSpace(os.Getenv("INCODA_DIR")); d != "" {
 		return filepath.Clean(d), nil
 	}
