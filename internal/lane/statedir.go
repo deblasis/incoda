@@ -18,6 +18,11 @@ func StateDir() (string, error) {
 	if err != nil {
 		return "", err
 	}
+	abs, err := filepath.Abs(dir)
+	if err != nil {
+		return "", err
+	}
+	dir = filepath.Clean(abs)
 	if isVolumeRoot(dir) {
 		return "", fmt.Errorf("refusing %s as a state directory: it is a volume root; set INCODA_DIR to a dedicated directory", dir)
 	}
