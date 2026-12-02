@@ -10,9 +10,11 @@ import (
 
 // StateDir resolves the machine-local, per-user directory that holds every
 // queue's state. Resolution order is INCODA_DIR, then the platform's
-// conventional per-user state location. A volume root is refused: the state
-// housekeeping owns `<state>/strays` and `<state>/queues`, so a state dir at
-// `D:\` would operate on the drive root itself.
+// conventional per-user state location. A volume-root path that survives
+// absolute resolution is refused: the state housekeeping owns
+// `<state>/strays` and `<state>/queues`, so a state dir at `D:\` would
+// operate on the drive root itself. Device-path and reparse-point aliases
+// are not resolved; they fail closed before any state write.
 func StateDir() (string, error) {
 	dir, err := resolveStateDir()
 	if err != nil {

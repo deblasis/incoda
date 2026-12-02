@@ -51,7 +51,7 @@ func TestScanKeepsTreeWithUnstatableEntry(t *testing.T) {
 }
 
 // A single-letter file at a root is a stray too: it is measured as one
-// file of its own size and is swept like a directory.
+// file of its own size.
 func TestScanMeasuresFileStray(t *testing.T) {
 	root := t.TempDir()
 	file := filepath.Join(root, "c")
