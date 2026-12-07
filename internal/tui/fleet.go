@@ -84,17 +84,39 @@ func (m Model) fleetKey_(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	return m, nil
 }
 
-// takeFleet stores one source's report for the fleet view and the selector.
-// It never touches the main report: that belongs to the selected source.
+// takeFleet stores the newest answer for one source, for the fleet view and
+// the selector. It never touches the main report: that belongs to the
+// selected source.
+//
+// Each load carries a sequence number from a per-source counter, so a message
+// older than one already stored is dropped: with a refresh every tick and a
+// load that can take seconds, two are often in flight, and a late failure
+// from the earlier one must not erase a newer success or show stale numbers.
+//
+// A failure is recorded, not deleted. That is what lets the view tell a peer
+// that has not answered yet from one whose latest answer was a failure.
 func (m *Model) takeFleet(msg fleetMsg) {
 	if m.fleets == nil {
 		m.fleets = map[string]*report.Report{}
 	}
-	if msg.err != nil {
-		delete(m.fleets, m.sourceKey(msg.idx))
+	if m.fleetSeq == nil {
+		m.fleetSeq = map[string]int{}
+	}
+	if m.fleetFailed == nil {
+		m.fleetFailed = map[string]bool{}
+	}
+	key := m.sourceKey(msg.idx)
+	if key == "" || msg.seq < m.fleetSeq[key] {
 		return
 	}
-	m.fleets[m.sourceKey(msg.idx)] = msg.rep
+	m.fleetSeq[key] = msg.seq
+	if msg.err != nil {
+		delete(m.fleets, key)
+		m.fleetFailed[key] = true
+		return
+	}
+	m.fleetFailed[key] = false
+	m.fleets[key] = msg.rep
 }
 
 // sourceKey names a source in the fleet map. The index alone is not enough
@@ -119,29 +141,36 @@ func (m Model) fleetOf(i int) *report.Report {
 // answered. A peer that did not answer stays selectable but says so.
 func (m Model) renderPick(w int) string {
 	st := m.st
-	rows := []string{
-		st.title.Render("Switch instance") + st.dim.Render("  ·  enter to open, esc to stay"),
+	header := []string{
+		trunc(st.title.Render("Switch instance")+st.dim.Render("  ·  enter to open, esc to stay"), w),
 		"",
 	}
 	const nameW, kindW, addrW = 24, 8, 26
 	// The header carries the same two-cell marker column as every row, or
 	// every column below it is shifted by two.
-	rows = append(rows, "  "+
+	header = append(header, trunc("  "+
 		st.colHead.Render(padRight("NAME", nameW))+" "+
 		st.colHead.Render(padRight("KIND", kindW))+" "+
 		st.colHead.Render(padRight("ADDRESS", addrW))+" "+
-		st.colHead.Render("STATE"))
+		st.colHead.Render("STATE"), w))
+	var rows []string
 	for i, s := range m.sources {
 		kind := "REMOTE"
 		if i == 0 {
 			kind = "LOCAL"
 		}
-		state := "unreachable"
+		// Three states, and the first two must not be confused. Until a load
+		// has been answered the peer is still being asked: on open every report
+		// is in flight, and a slow peer can take seconds. Only a load that
+		// came back with an error makes it unreachable.
+		state := "…"
 		if r := m.fleetOf(i); r != nil {
 			state = "ok"
 			if r.Memory.HaveTotal {
 				state = fmt.Sprintf("%.0f%% mem", pctUsed(r.Memory))
 			}
+		} else if m.fleetFailed[m.sourceKey(i)] {
+			state = "unreachable"
 		}
 		mark := "  "
 		if i == m.src {
@@ -151,23 +180,25 @@ func (m Model) renderPick(w int) string {
 		if i == 0 {
 			addr = "this machine"
 		}
-		// Cut, then pad: a cell may never grow past its column. The selected
-		// row is repainted to the full width, so its highlight reaches the
-		// edge like every other row.
-		line := mark +
-			padRight(trunc(s.Name, nameW), nameW) + " " +
-			padRight(kind, kindW) + " " +
-			st.dim.Render(padRight(addr, addrW)) + " " +
-			trunc(state, 14)
+		// Cut, then pad: a cell may never grow past its column. The whole row
+		// is cut to the width too, since the vertical join pads every other
+		// row to the widest one. The selected row is repainted to the full
+		// width, so its highlight reaches the edge like every other row.
+		line := trunc(mark+
+			padRight(trunc(s.Name, nameW), nameW)+" "+
+			padRight(kind, kindW)+" "+
+			st.dim.Render(padRight(addr, addrW))+" "+
+			trunc(state, 14), w)
 		if i == m.pickSel {
 			line = st.selected.Render(padRight(trunc(stripANSI(line), w), w))
 		}
 		rows = append(rows, line)
 	}
+	var footer []string
 	if n := len(m.sources); n > 0 {
-		rows = append(rows, "", st.dim.Render(fmt.Sprintf("%d/%d", m.pickSel+1, n)))
+		footer = []string{"", st.dim.Render(fmt.Sprintf("%d/%d", m.pickSel+1, n))}
 	}
-	return strings.Join(scrollWindow(rows, m.pickSel, m.bodyRows()), "\n")
+	return strings.Join(pinnedScroll(header, rows, footer, m.pickSel, m.bodyRows()), "\n")
 }
 
 // stripANSI removes SGR sequences so a row can be measured and re-painted
@@ -188,30 +219,50 @@ func pctUsed(mem sysinfo.Memory) float64 {
 	return float64(used) / float64(mem.TotalBytes) * 100
 }
 
-// scrollWindow keeps the selected row on screen and returns at most rows
-// lines. sel is an index into the entry rows, which start after a fixed
-// header of head lines.
-func scrollWindow(all []string, sel, rows int) []string {
-	const head = 2 // title + blank
-	if rows < 1 || len(all) <= rows {
-		return all
+// pinnedScroll lays out a list whose top and bottom lines stay put: the
+// header and the footer are drawn in full, and only the rows between them
+// scroll. sel, an index into rows, is kept on screen. It never returns more
+// than height lines; when everything fits, it returns the whole list.
+//
+// A terminal too short for header, rows and footer gives up lines from the
+// bottom: the footer first, then the rows, and the header last, since the
+// header says what the screen is.
+func pinnedScroll(header, rows, footer []string, sel, height int) []string {
+	if height < 1 {
+		return nil
 	}
-	top := head
-	for top+rows-head-1 < sel+head {
-		top++
+	room := height - len(header) - len(footer)
+	if room < 0 {
+		// Not enough height for both: drop footer lines from the end until
+		// the remainder fits, then the header if it still does not.
+		keep := height - len(header)
+		if keep < 0 {
+			if height < len(header) {
+				return header[:height]
+			}
+			return header
+		}
+		return append(append([]string{}, header...), footer[:keep]...)
 	}
-	if top > head {
-		top--
+	if len(rows) <= room {
+		return append(append(append([]string{}, header...), rows...), footer...)
 	}
-	end := top + rows - head + head
-	if end > len(all) {
-		end = len(all)
-		top = end - rows
+	if room == 0 {
+		return append(append([]string{}, header...), footer...)
+	}
+	// The last row's window starts here, so a selection at the end shows
+	// the bottom of the list rather than a gap below it.
+	top := sel - room + 1
+	if top > len(rows)-room {
+		top = len(rows) - room
 	}
 	if top < 0 {
 		top = 0
 	}
-	return all[top:end]
+	if sel < top {
+		top = sel
+	}
+	return append(append(append([]string{}, header...), rows[top:top+room]...), footer...)
 }
 
 // renderFleet is orchestrator mode: one row per connected node with its
@@ -235,17 +286,19 @@ func (m Model) renderFleet(w int) string {
 		poolW = min(poolW, 34)
 	}
 
-	head := st.title.Render("Fleet") + st.dim.Render("  ·  every connected node  ·  enter opens a node, r refreshes, o or esc leaves")
-	rows := []string{trunc(head, w), ""}
-
+	header := []string{
+		trunc(st.title.Render("Fleet")+st.dim.Render("  ·  every connected node  ·  enter opens a node, r refreshes, o or esc leaves"), w),
+		"",
+	}
 	hdr := "  " + padRight("NODE", nameW) + " " +
 		padRight("KIND", kindW) + " " + padRight("MEMORY", memW) + " " +
 		padRight("SWAP", swapW) + " " + padRight("CPU", cpuW)
 	if showPools {
 		hdr += " " + "POOLS"
 	}
-	rows = append(rows, st.colHead.Render(trunc(hdr, w)))
+	header = append(header, st.colHead.Render(trunc(hdr, w)))
 
+	var rows []string
 	for i, s := range m.sources {
 		kind := "REMOTE"
 		if i == 0 {
@@ -282,18 +335,20 @@ func (m Model) renderFleet(w int) string {
 		rows = append(rows, line)
 	}
 
+	// The notes and the total stay put below the rows.
+	var footer []string
 	if !showPools {
-		rows = append(rows, "", st.dim.Render(trunc("pools are hidden on a terminal this narrow; widen the window to see them", w)))
+		footer = append(footer, "", st.dim.Render(trunc("pools are hidden on a terminal this narrow; widen the window to see them", w)))
 	}
 	// A total line, so the fleet reads as one machine made of parts.
 	tot, haveTot := m.fleetTotal()
 	if haveTot {
-		rows = append(rows, "", st.dim.Render(trunc(fmt.Sprintf("fleet memory in use: %s of %s", sysinfo.Human(tot.used), sysinfo.Human(tot.total)), w)))
+		footer = append(footer, "", st.dim.Render(trunc(fmt.Sprintf("fleet memory in use: %s of %s", sysinfo.Human(tot.used), sysinfo.Human(tot.total)), w)))
 	}
 	if len(m.sources) == 1 {
-		rows = append(rows, "", st.dim.Render(trunc("no other node is reachable; enable fleet on another machine and it appears here", w)))
+		footer = append(footer, "", st.dim.Render(trunc("no other node is reachable; enable fleet on another machine and it appears here", w)))
 	}
-	return clipLines(strings.Join(rows, "\n"), m.bodyRows())
+	return strings.Join(pinnedScroll(header, rows, footer, m.pickSel, m.bodyRows()), "\n")
 }
 
 // memCell is "used/total" at a fixed width, from the node's own report.

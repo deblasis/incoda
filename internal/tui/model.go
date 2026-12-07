@@ -315,11 +315,14 @@ type Model struct {
 	// pickSel is the instance selector's cursor and pickTop its first
 	// visible row; from is the screen to return to on esc. (psel/ptop are
 	// the queue screen's participant cursor.)
-	pickSel int
-	pickTop int
-	from    screen
-	fleets  map[string]*report.Report // per-source reports for the fleet view
-	fleetQ  map[int]bool              // which sources are expanded to show pools
+	pickSel     int
+	pickTop     int
+	from        screen
+	fleets      map[string]*report.Report // per-source reports for the fleet view
+	fleetSeq    map[string]int            // the newest load sequence taken per source
+	fleetFailed map[string]bool           // the newest answer per source was a failure
+	fleetNext   map[int]int               // the next load sequence per source
+	fleetQ      map[int]bool              // which sources are expanded to show pools
 
 	qsel      int    // selected row in the overview
 	qtop      int    // first overview line on screen
@@ -491,26 +494,37 @@ func (m Model) selectSource(i int) (tea.Model, tea.Cmd) {
 
 // loadAllFleet asks every source for a report. takeFleet makes the map when
 // the first one lands.
-func (m Model) loadAllFleet() tea.Cmd {
+//
+// It is called on a pointer: it advances each source's load sequence, and
+// that count must survive the call, or every load is sequence 1 and no
+// answer is ever recognised as stale.
+func (m *Model) loadAllFleet() tea.Cmd {
+	if m.fleetNext == nil {
+		m.fleetNext = map[int]int{}
+	}
 	var cmds []tea.Cmd
 	for i := range m.sources {
-		cmds = append(cmds, m.loadFleet(i))
+		m.fleetNext[i]++
+		cmds = append(cmds, m.loadFleet(i, m.fleetNext[i]))
 	}
 	return tea.Batch(cmds...)
 }
 
-// fleetMsg is one source's report for the fleet view.
+// fleetMsg is one source's answer for the fleet view and the selector. seq
+// orders the loads of one source, so a late answer from an earlier load can
+// be told from the current one.
 type fleetMsg struct {
 	idx int
 	rep *report.Report
 	err error
+	seq int
 }
 
-func (m Model) loadFleet(i int) tea.Cmd {
+func (m Model) loadFleet(i, seq int) tea.Cmd {
 	load := m.sources[i].Load
 	return func() tea.Msg {
 		rep, err := load()
-		return fleetMsg{idx: i, rep: rep, err: err}
+		return fleetMsg{idx: i, rep: rep, err: err, seq: seq}
 	}
 }
 
@@ -609,9 +623,9 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.pending.unacked = true
 		}
 		m.clampScroll()
-		// The fleet view shows every source, so it refreshes every source.
+		// Both fleet screens show every source, so both refresh every source.
 		// The selected source's own load continues unchanged either way.
-		if m.screen == screenFleet {
+		if m.screen == screenFleet || m.screen == screenPeerPick {
 			// The header and gauge belong to the selected source; keep them
 			// live too, or they sit on "loading…" for the whole view.
 			return m, tea.Batch(m.loadAllFleet(), m.load())

@@ -757,9 +757,9 @@ func (m Model) renderBottom(w int) string {
 	case screenPty:
 		help = "drag to select · y copy · esc back · ↑/↓ or wheel scroll · PgUp/PgDn page · End follows the tail"
 	case screenPeerPick:
-		help = "↑/↓ or wheel · enter switch to the selected instance · esc stay · q quit"
+		help = "↑/↓ or wheel · enter switch to the selected instance · esc or q back"
 	case screenFleet:
-		help = "↑/↓ or wheel · enter open the selected node · r refresh · o or esc back · q quit"
+		help = "↑/↓ or wheel · enter open the selected node · r refresh · o, esc or q back"
 		if m.help {
 			help += "\n" + "memory is used/total from each node's own report; swap is the used amount only, because that is all a node reports; pools are held/total, naming the held ones"
 		}
