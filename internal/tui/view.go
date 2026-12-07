@@ -37,6 +37,10 @@ func (m Model) render() string {
 		body = m.renderOverview(w)
 	case screenPty:
 		body = m.renderPty(w)
+	case screenPeerPick:
+		body = m.renderPick(w)
+	case screenFleet:
+		body = m.renderFleet(w)
 	default:
 		body = m.renderQueue(w)
 	}
@@ -115,7 +119,10 @@ func (m Model) renderHeader(w int) string {
 	if gap < 1 {
 		gap = 1
 	}
-	return left + "  " + mid + strings.Repeat(" ", gap) + right
+	// The header is the widest row on a narrow terminal, and the vertical
+	// join pads every other row to it. Cut it to the width so it cannot
+	// drag the whole screen past the edge.
+	return trunc(left+"  "+mid+strings.Repeat(" ", gap)+right, w)
 }
 
 // renderBanner is the banner of a state directory not upgraded yet (spec
@@ -132,7 +139,7 @@ func (m Model) renderBanner(w int) string {
 		}
 		text += " · read-only"
 		if len(m.sources) > 1 {
-			text += " · p switches instance"
+			text += " · p picks an instance"
 		}
 		lines = append(lines, m.st.accent.Render(trunc(text, w)))
 	}
@@ -190,7 +197,9 @@ func (m Model) renderGauge(w int) string {
 			line += swap
 		}
 	}
-	return line
+	// Like the header: this can be the widest row on a narrow terminal,
+	// and the join pads every other row to it.
+	return trunc(line, w)
 }
 
 func (m Model) pctGauge(label string, pct float64, width int) string {
@@ -720,12 +729,12 @@ func (m Model) renderBottom(w int) string {
 	case screenOverview:
 		help = "↑/↓ or wheel · click select · double-click open · enter open · r refresh · ? help · q quit"
 		if len(m.sources) > 1 {
-			help = "↑/↓ or wheel · click select · enter open · p switch instance · r refresh · ? help · q quit"
+			help = "↑/↓ or wheel · click select · enter open · p switch instance · o fleet · r refresh · ? help · q quit"
 		}
 		if m.help {
 			help += "\n" + "inside a queue: k kills the selected job with a reason, K forces it · every kill is logged with who and why"
 			if len(m.sources) > 1 {
-				help += "\n" + "p cycles the local instance and every discovered peer; a remote view is read-only and says REMOTE in the header"
+				help += "\n" + "p opens a list of the local instance and every discovered peer; a remote view is read-only and says REMOTE in the header · o shows every node with its memory, swap, CPU and pools"
 			}
 		}
 	case screenQueue:
@@ -739,14 +748,21 @@ func (m Model) renderBottom(w int) string {
 			help = "↑/↓ or wheel · click select · k kill · K force-kill · enter pty output · r refresh · esc back · q quit" + remoteHint
 		}
 		if m.remote() {
-			help = "↑/↓ or wheel · click select · p switch instance · r refresh · esc back · q quit"
+			help = "↑/↓ or wheel · click select · p switch instance · o fleet · r refresh · esc back · q quit"
 			if m.single {
-				help = "↑/↓ or wheel · click select · p switch instance · r refresh · q quit"
+				help = "↑/↓ or wheel · click select · p switch instance · o fleet · r refresh · q quit"
 			}
 			help += " · read-only remote"
 		}
 	case screenPty:
 		help = "drag to select · y copy · esc back · ↑/↓ or wheel scroll · PgUp/PgDn page · End follows the tail"
+	case screenPeerPick:
+		help = "↑/↓ or wheel · enter switch to the selected instance · esc stay · q quit"
+	case screenFleet:
+		help = "↑/↓ or wheel · enter open the selected node · r refresh · o or esc back · q quit"
+		if m.help {
+			help += "\n" + "memory is used/total from each node's own report; swap is the used amount only, because that is all a node reports; pools are held/total, naming the held ones"
+		}
 	case screenKillPrompt:
 		help = "type the reason · enter confirm · esc cancel"
 	case screenKillPending:

@@ -41,6 +41,8 @@ Commands:
 incoda run --queue <KEY> --reason "what this is" -- <cmd...>
 incoda status --queue <KEY>          # who holds it, from which folder, and who is waiting; a 🖥️ marks a pty job
 incoda watch                         # live overview of every queue; enter opens one, and on a 🖥️ job it streams the job's captured output, read-only
+incoda watch  → p                    # pick another incoda instance to look at, this machine or a discovered peer; a peer's screen is read-only
+incoda watch  → o                    # every connected node in one table: memory, swap, CPU and pools
 ```
 
 - `run` blocks while the queue is busy and releases on exit, including on a

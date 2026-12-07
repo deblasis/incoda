@@ -39,6 +39,8 @@ const (
 	screenPty
 	screenKillPrompt
 	screenKillPending
+	screenPeerPick // p: choose an instance from a list
+	screenFleet    // o: every connected node at a glance
 )
 
 // ackGrace is how long a kill waits for the participant to let go before
@@ -310,6 +312,15 @@ type Model struct {
 	sources []Source
 	src     int
 
+	// pickSel is the instance selector's cursor and pickTop its first
+	// visible row; from is the screen to return to on esc. (psel/ptop are
+	// the queue screen's participant cursor.)
+	pickSel int
+	pickTop int
+	from    screen
+	fleets  map[string]*report.Report // per-source reports for the fleet view
+	fleetQ  map[int]bool              // which sources are expanded to show pools
+
 	qsel      int    // selected row in the overview
 	qtop      int    // first overview line on screen
 	key       string // queue open in the queue screen
@@ -434,15 +445,35 @@ func (m Model) source() Source {
 	return Source{Name: "local", Load: m.opt.Load}
 }
 
-// switchSource cycles local and discovered peers. A stale report is cleared
-// immediately, so the screen never shows one instance's queues under another
-// instance's name.
-func (m Model) switchSource(delta int) (tea.Model, tea.Cmd) {
+// openPick shows the instance selector. It is a list, not a cycle: with a
+// dozen machines "next" is a bad way to reach one of them.
+func (m Model) openPick() (tea.Model, tea.Cmd) {
 	if len(m.sources) < 2 {
 		m.say("no other incoda instances discovered", true)
 		return m, nil
 	}
-	m.src = (m.src + delta + len(m.sources)) % len(m.sources)
+	m.from = m.screen
+	m.pickSel = m.src
+	m.pickTop = 0
+	m.screen = screenPeerPick
+	// The selector shows who is up, so it needs a report from every source.
+	return m, m.loadAllFleet()
+}
+
+// openFleet shows every connected node: memory, swap, CPU and pools.
+func (m Model) openFleet() (tea.Model, tea.Cmd) {
+	m.from = m.screen
+	m.screen = screenFleet
+	return m, m.loadAllFleet()
+}
+
+// selectSource switches to source i. A stale report is cleared immediately,
+// so the screen never shows one instance's queues under another's name.
+func (m Model) selectSource(i int) (tea.Model, tea.Cmd) {
+	if i < 0 || i >= len(m.sources) {
+		return m, nil
+	}
+	m.src = i
 	m.rep = nil
 	m.loadErr = nil
 	m.key = ""
@@ -456,6 +487,31 @@ func (m Model) switchSource(delta int) (tea.Model, tea.Cmd) {
 	}
 	m.say("viewing "+label, false)
 	return m, m.load()
+}
+
+// loadAllFleet asks every source for a report. takeFleet makes the map when
+// the first one lands.
+func (m Model) loadAllFleet() tea.Cmd {
+	var cmds []tea.Cmd
+	for i := range m.sources {
+		cmds = append(cmds, m.loadFleet(i))
+	}
+	return tea.Batch(cmds...)
+}
+
+// fleetMsg is one source's report for the fleet view.
+type fleetMsg struct {
+	idx int
+	rep *report.Report
+	err error
+}
+
+func (m Model) loadFleet(i int) tea.Cmd {
+	load := m.sources[i].Load
+	return func() tea.Msg {
+		rep, err := load()
+		return fleetMsg{idx: i, rep: rep, err: err}
+	}
 }
 
 func (m Model) tick() tea.Cmd {
@@ -507,6 +563,9 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case tea.BackgroundColorMsg:
 		m.st = newStyles(msg.IsDark())
 		return m, nil
+	case fleetMsg:
+		m.takeFleet(msg)
+		return m, nil
 	case reportMsg:
 		if msg.src != m.src {
 			// A load that finished after a peer switch belongs to the old
@@ -550,6 +609,13 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.pending.unacked = true
 		}
 		m.clampScroll()
+		// The fleet view shows every source, so it refreshes every source.
+		// The selected source's own load continues unchanged either way.
+		if m.screen == screenFleet {
+			// The header and gauge belong to the selected source; keep them
+			// live too, or they sit on "loading…" for the whole view.
+			return m, tea.Batch(m.loadAllFleet(), m.load())
+		}
 		return m, m.load()
 	case killRequestedMsg:
 		if m.pending == nil || m.pending.seq != msg.seq {
@@ -656,6 +722,10 @@ func (m Model) key_(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		return m, tea.Quit
 	}
 	switch m.screen {
+	case screenPeerPick:
+		return m.pickKey_(msg)
+	case screenFleet:
+		return m.fleetKey_(msg)
 	case screenOverview:
 		switch k {
 		case "q":
@@ -672,9 +742,9 @@ func (m Model) key_(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 				m.screen = screenQueue
 			}
 		case "p":
-			return m.switchSource(1)
-		case "P", "shift+p":
-			return m.switchSource(-1)
+			return m.openPick()
+		case "o":
+			return m.openFleet()
 		case "r":
 			return m, m.load()
 		case "?":
@@ -719,9 +789,9 @@ func (m Model) key_(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 				return m, m.input.Focus()
 			}
 		case "p":
-			return m.switchSource(1)
-		case "P", "shift+p":
-			return m.switchSource(-1)
+			return m.openPick()
+		case "o":
+			return m.openFleet()
 		case "r":
 			return m, m.load()
 		case "?":
