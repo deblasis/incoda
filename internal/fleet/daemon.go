@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"os"
 	"os/exec"
@@ -78,6 +79,16 @@ func EnsureServer(ctx context.Context, stateDir, version string) (ServerState, e
 	if st, ok := liveState(ctx, stateDir, cfg, version); ok {
 		return st, nil
 	}
+	// A launcher killed between creating its task and the server starting
+	// leaves the task and the batch file behind, and no server ever runs to
+	// remove them. Sweep what an earlier start left, under the lock so two
+	// commands do not delete a task one of them is about to use. On a direct
+	// start there is nothing to remove.
+	//
+	// A residue that cannot be removed is reported in the server's log on
+	// the next start rather than refusing this one: a start that can work
+	// must still be tried.
+	_ = cleanLaunchResidue(stateDir, io.Discard)
 	// Before anything is spawned, find out what already answers where this
 	// server would listen. server.json is only a hint: a fresh state
 	// directory has none, and a stale one can name a port that another
@@ -217,8 +228,6 @@ func launchDetached(exe, stateDir string, logf *os.File) (int, func() error, fun
 	}
 	return cmd.Process.Pid, cmd.Wait, nil, nil
 }
-
-const schedulerStartDelay = 400 * time.Millisecond
 
 // exitText names how a child ended, for the startup error.
 func exitText(err error) string {
@@ -442,6 +451,14 @@ func recentStartFailure(stateDir string, cfg Config) error {
 	if time.Since(f.At) > startFailureTTL {
 		clearStartFailure(stateDir)
 		return nil
+	}
+	// The remedy must fit the fault. A bind that could not be made is fixed
+	// with `fleet port`; a tailscale refusal already names its own remedy
+	// (`fleet bind`, or starting tailscale), and appending "fix the port" to
+	// it sends the user to the wrong subsystem for as long as the failure is
+	// remembered. A reason that names `incoda fleet` carries its own remedy.
+	if strings.Contains(f.Reason, "incoda fleet ") {
+		return fmt.Errorf("%s (not retried since a recent failure)", f.Reason)
 	}
 	return fmt.Errorf("%s (not retried since a recent failure; fix the port with: incoda fleet port N)", f.Reason)
 }

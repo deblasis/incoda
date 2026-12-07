@@ -263,6 +263,33 @@ func TestFailedStartIsRememberedUntilTheConfigChanges(t *testing.T) {
 	}
 }
 
+// A remembered failure offers the remedy that fits its cause. A tailscale
+// refusal names `fleet bind`; retelling it as "fix the port" for two minutes
+// sends the user to the wrong subsystem. A bind failure is still a port
+// problem and keeps the port remedy.
+func TestRememberedFailureNamesTheRemedyThatFits(t *testing.T) {
+	dir := t.TempDir()
+	cfg := Config{Schema: Schema, Enabled: true, Port: 47811}
+	tailscale := errors.New("fleet: server exited at startup (exit 1); tailscale is installed but did not answer; start tailscale, or name the addresses with: incoda fleet bind")
+	_ = noteStartFailure(dir, cfg, tailscale)
+	got := recentStartFailure(dir, cfg)
+	if got == nil {
+		t.Fatal("the failure must be remembered")
+	}
+	if strings.Contains(got.Error(), "fix the port") || strings.Contains(got.Error(), "fleet port") {
+		t.Fatalf("a tailscale refusal must not be retold as a port problem: %v", got)
+	}
+	if !strings.Contains(got.Error(), "fleet bind") {
+		t.Fatalf("the reason's own remedy must survive: %v", got)
+	}
+	clearStartFailure(dir)
+	port := errors.New("fleet: server exited at startup (exit 1); port taken")
+	_ = noteStartFailure(dir, cfg, port)
+	if got := recentStartFailure(dir, cfg); got == nil || !strings.Contains(got.Error(), "fleet port N") {
+		t.Fatalf("a bind failure keeps the port remedy: %v", got)
+	}
+}
+
 // An expired marker is not a blocker.
 func TestExpiredStartFailureIsForgotten(t *testing.T) {
 	dir := t.TempDir()
