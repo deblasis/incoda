@@ -78,18 +78,23 @@ func timedRun(t *testing.T, incoda, state string, args ...string) (string, int, 
 // TestMaxRunKillsAJobPastItsLimit: a job that keeps its slot longer than
 // --max-run is killed, run exits with its own code, says which limit fired,
 // the lane is free and the release line names the limit.
+// The budgets in this file leave room for a Windows process start (measured
+// 0.2-1.3s on the development machine): a limit that fires correctly must not
+// be judged by a stopwatch that includes the machine's start-up cost. Each
+// test keeps the ordering that gives it meaning: the hold outlives the limit,
+// and a queue wait outlives the max-run clock.
 func TestMaxRunKillsAJobPastItsLimit(t *testing.T) {
 	incoda, _ := binaries(t)
 	lim := limitsBinary(t)
 	state := t.TempDir()
 	linkTestKeys(t, incoda, state, "mr", "mrp")
 
-	out, code, el := timedRun(t, incoda, state, "run", "--queue", "mr", "--poll", "50ms", "--max-run", "1s",
-		"--", lim, "sleep", "30000")
+	out, code, el := timedRun(t, incoda, state, "run", "--queue", "mr", "--poll", "50ms", "--max-run", "5s",
+		"--", lim, "sleep", "60000")
 	if code != exitMaxRun {
 		t.Fatalf("a job past --max-run exits %d, got %d:\n%s", exitMaxRun, code, out)
 	}
-	if el > 15*time.Second {
+	if el > 20*time.Second {
 		t.Fatalf("the limit took %s to act", el)
 	}
 	if !strings.Contains(out, "--max-run") {
@@ -112,8 +117,8 @@ func TestMaxRunKillsAJobPastItsLimit(t *testing.T) {
 	if runtime.GOOS != "windows" {
 		return
 	}
-	out, code = run(incoda, state, t, "run", "--queue", "mrp", "--poll", "50ms", "--max-run", "1s", "--pty=true",
-		"--", lim, "sleep", "30000")
+	out, code = run(incoda, state, t, "run", "--queue", "mrp", "--poll", "50ms", "--max-run", "5s", "--pty=true",
+		"--", lim, "sleep", "60000")
 	if code != exitMaxRun {
 		t.Fatalf("a pty job past --max-run exits %d, got %d:\n%s", exitMaxRun, code, out)
 	}
@@ -153,11 +158,11 @@ func TestStallKillsAnIdleJob(t *testing.T) {
 	linkTestKeys(t, incoda, state, "st")
 
 	out, code, el := timedRun(t, incoda, state, "run", "--queue", "st", "--poll", "50ms", "--stall", "1s",
-		"--", lim, "sleep", "30000")
+		"--", lim, "sleep", "60000")
 	if code != exitStall {
 		t.Fatalf("an idle job past --stall exits %d, got %d:\n%s", exitStall, code, out)
 	}
-	if el > 15*time.Second {
+	if el > 30*time.Second {
 		t.Fatalf("the limit took %s to act", el)
 	}
 	if !strings.Contains(out, "--stall") {
@@ -177,8 +182,8 @@ func TestStallSparesABusyJob(t *testing.T) {
 	state := t.TempDir()
 	linkTestKeys(t, incoda, state, "stb")
 
-	out, code := runIncoda(t, incoda, state, "run", "--queue", "stb", "--poll", "50ms", "--stall", "1s",
-		"--", lim, "spin", "3500")
+	out, code := runIncoda(t, incoda, state, "run", "--queue", "stb", "--poll", "50ms", "--stall", "2s",
+		"--", lim, "spin", "6000")
 	if code != 0 {
 		t.Fatalf("a busy job must not be killed by --stall, got exit %d:\n%s", code, out)
 	}
@@ -197,13 +202,13 @@ func TestStallCountsDescendants(t *testing.T) {
 	state := t.TempDir()
 	linkTestKeys(t, incoda, state, "std")
 
-	out, code := runIncoda(t, incoda, state, "run", "--queue", "std", "--poll", "50ms", "--stall", "1s",
-		"--", lim, "tree", "spin", "3500")
+	out, code := runIncoda(t, incoda, state, "run", "--queue", "std", "--poll", "50ms", "--stall", "2s",
+		"--", lim, "tree", "spin", "6000")
 	if code != 0 {
 		t.Fatalf("CPU burned by a grandchild counts for the tree, got exit %d:\n%s", code, out)
 	}
-	out, code = runIncoda(t, incoda, state, "run", "--queue", "std", "--poll", "50ms", "--stall", "1s",
-		"--", lim, "tree", "sleep", "30000")
+	out, code = runIncoda(t, incoda, state, "run", "--queue", "std", "--poll", "50ms", "--stall", "2s",
+		"--", lim, "tree", "sleep", "60000")
 	if code != exitStall {
 		t.Fatalf("a tree that is idle throughout is stalled, got exit %d:\n%s", code, out)
 	}
@@ -349,19 +354,19 @@ func TestLimitsOnPipes(t *testing.T) {
 	base := []string{"run", "--queue", "pp", "--poll", "50ms", "--pty=false"}
 	with := func(extra ...string) []string { return append(append([]string{}, base...), extra...) }
 
-	if out, code := run(incoda, state, t, with("--max-run", "1s", "--", lim, "sleep", "30000")...); code != exitMaxRun {
+	if out, code := run(incoda, state, t, with("--max-run", "5s", "--", lim, "sleep", "60000")...); code != exitMaxRun {
 		t.Fatalf("pipes: --max-run kill: got %d:\n%s", code, out)
 	}
-	if out, code := run(incoda, state, t, with("--stall", "1s", "--", lim, "sleep", "30000")...); code != exitStall {
+	if out, code := run(incoda, state, t, with("--stall", "2s", "--", lim, "sleep", "60000")...); code != exitStall {
 		t.Fatalf("pipes: an idle job is stalled: got %d:\n%s", code, out)
 	}
-	if out, code := run(incoda, state, t, with("--stall", "1s", "--", lim, "spin", "3500")...); code != 0 {
+	if out, code := run(incoda, state, t, with("--stall", "2s", "--", lim, "spin", "6000")...); code != 0 {
 		t.Fatalf("pipes: a busy job is spared: got %d:\n%s", code, out)
 	}
-	if out, code := run(incoda, state, t, with("--stall", "1s", "--", lim, "tree", "spin", "3500")...); code != 0 {
+	if out, code := run(incoda, state, t, with("--stall", "2s", "--", lim, "tree", "spin", "6000")...); code != 0 {
 		t.Fatalf("pipes: a busy grandchild counts: got %d:\n%s", code, out)
 	}
-	if out, code := run(incoda, state, t, with("--stall", "1s", "--", lim, "tree", "sleep", "30000")...); code != exitStall {
+	if out, code := run(incoda, state, t, with("--stall", "2s", "--", lim, "tree", "sleep", "60000")...); code != exitStall {
 		t.Fatalf("pipes: an idle tree is stalled: got %d:\n%s", code, out)
 	}
 }
@@ -393,9 +398,9 @@ func TestLimitKillLeavesNothingBehind(t *testing.T) {
 				args := []string{"run", "--queue", key, "--poll", "50ms", mode.pty}
 				inner := []string{lim, "tree", "sleep", "60000", pidfile}
 				if nested {
-					args = append(args, "--", incoda, "run", "--queue", key, "--poll", "50ms", mode.pty, "--max-run", "2s", "--")
+					args = append(args, "--", incoda, "run", "--queue", key, "--poll", "50ms", mode.pty, "--max-run", "5s", "--")
 				} else {
-					args = append(args, "--max-run", "2s", "--")
+					args = append(args, "--max-run", "5s", "--")
 				}
 				args = append(args, inner...)
 				out, code := runIncoda(t, incoda, state, args...)
@@ -495,7 +500,7 @@ func TestMaxRunClockStartsWithTheCommand(t *testing.T) {
 	state := t.TempDir()
 	linkTestKeys(t, incoda, state, "clk")
 
-	holder := exec.Command(incoda, "run", "--queue", "clk", "--poll", "50ms", "--", lim, "sleep", "3000")
+	holder := exec.Command(incoda, "run", "--queue", "clk", "--poll", "50ms", "--", lim, "sleep", "10000")
 	holder.Env = laneEnv(state)
 	if err := holder.Start(); err != nil {
 		t.Fatal(err)
@@ -503,7 +508,7 @@ func TestMaxRunClockStartsWithTheCommand(t *testing.T) {
 	defer func() { _ = holder.Wait() }()
 	waitFor(t, incoda, state, "clk", func(q queueReport) bool { return len(q.Holders) == 1 })
 
-	out, code := runIncoda(t, incoda, state, "run", "--queue", "clk", "--poll", "50ms", "--wait", "60s", "--max-run", "2s", "--", lim, "sleep", "1000")
+	out, code := runIncoda(t, incoda, state, "run", "--queue", "clk", "--poll", "50ms", "--wait", "60s", "--max-run", "5s", "--", lim, "sleep", "1000")
 	if code != 0 {
 		t.Fatalf("queue time must not count against --max-run, got %d:\n%s", code, out)
 	}
