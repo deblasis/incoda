@@ -33,6 +33,7 @@ func hasTestFlag() bool {
 	}
 	return false
 }
+
 // TestMain makes it impossible for a test in this package to remove a real
 // drive-root entry. rootStrayScan returns an empty list unless a test replaces
 // it with its own stub, so the command has nothing to act on.
