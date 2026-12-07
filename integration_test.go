@@ -240,7 +240,10 @@ func TestSlotsAllowExactlyN(t *testing.T) {
 
 	const n = 6
 	const slots = 2
-	const holdMS = 500
+	// The hold is long enough that the first two holders must overlap: a
+	// Windows process start costs 0.2-1.3s here, so a 500ms hold left the
+	// children serialised and the overlap unobservable.
+	const holdMS = 5000
 
 	var wg sync.WaitGroup
 	errs := make([]error, n)
@@ -581,7 +584,7 @@ func TestFIFOOrder(t *testing.T) {
 	stamps := t.TempDir()
 
 	holder := exec.Command(incoda, "run", "--queue", "fifo", "--wait", "60s", "--poll", "50ms", "--quiet",
-		"--", stamp, filepath.Join(stamps, "holder.txt"), "holder", "3000")
+		"--", stamp, filepath.Join(stamps, "holder.txt"), "holder", "10000")
 	holder.Env = laneEnv(state)
 	if err := holder.Start(); err != nil {
 		t.Fatal(err)
