@@ -334,12 +334,26 @@ func fleetAdd(dir string, cfg *fleet.Config, args []string, stdout, stderr io.Wr
 }
 
 // cmdFleetServe is the hidden, detached server entry.
-func cmdFleetServe(stderr io.Writer) int {
+func cmdFleetServe(args []string, stderr io.Writer) int {
+	// `fleet-serve --dir DIR` names the state directory on the command line.
+	// The Task Scheduler starts the server without the launcher's
+	// environment, so this is the one place INCODA_DIR cannot be relied on.
+	if len(args) == 2 && args[0] == "--dir" && strings.TrimSpace(args[1]) != "" {
+		return serveFleetIn(strings.TrimSpace(args[1]), stderr)
+	}
+	if len(args) != 0 {
+		fmt.Fprintln(stderr, "incoda: usage: incoda fleet-serve [--dir DIR]")
+		return ExitUsage
+	}
 	dir, err := lane.StateDir()
 	if err != nil {
 		fmt.Fprintf(stderr, "incoda: cannot resolve state directory: %v\n", err)
 		return ExitState
 	}
+	return serveFleetIn(dir, stderr)
+}
+
+func serveFleetIn(dir string, stderr io.Writer) int {
 	ctx, stop := fleetContext()
 	defer stop()
 	if err := fleet.Serve(ctx, dir, incodaVersion(), stderr); err != nil {

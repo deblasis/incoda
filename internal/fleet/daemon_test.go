@@ -291,14 +291,14 @@ func fakeLauncher(t *testing.T, exitNow bool) *int {
 	t.Helper()
 	calls := 0
 	saved := launcher
-	launcher = func(exe, stateDir string, logf *os.File) (int, func() error, error) {
+	launcher = func(exe, stateDir string, logf *os.File) (int, func() error, func(), error) {
 		calls++
 		if exitNow {
 			// The shape of a spawn that could not bind: gone at once.
-			return 4242, func() error { return &exec.ExitError{} }, nil
+			return 4242, func() error { return &exec.ExitError{} }, nil, nil
 		}
 		// A server that never comes up and never exits.
-		return 4242, func() error { <-time.After(time.Hour); return nil }, nil
+		return 4242, func() error { <-time.After(time.Hour); return nil }, nil, nil
 	}
 	t.Cleanup(func() { launcher = saved })
 	return &calls

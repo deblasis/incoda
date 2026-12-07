@@ -123,33 +123,58 @@ func EnsureServer(ctx context.Context, stateDir, version string) (ServerState, e
 	if err != nil {
 		return ServerState{}, err
 	}
-	pid, wait, err := launchServer(exe, stateDir, logf)
+	pid, wait, cleanup, err := launchServer(exe, stateDir, logf)
 	if err != nil {
 		return ServerState{}, fmt.Errorf("fleet: starting the server: %w", err)
 	}
+	// A scheduler start leaves a task and a batch file behind. They may only
+	// be removed once this function returns: before that the scheduler may
+	// not have opened the batch file yet. Every return below runs this.
+	defer func() {
+		if cleanup != nil {
+			cleanup()
+		}
+	}()
 
 	waitUntil := time.Now().Add(8 * time.Second)
+	// A scheduler start is not our child: there is no exit to wait for and
+	// no pid of ours to match. Readiness then rests on the server publishing
+	// server.json and answering with this state directory's instance id
+	// (readyState), which is what keeps a stale or foreign file from
+	// counting as success.
 	exited := make(chan error, 1)
-	go func() { exited <- wait() }()
+	if wait != nil {
+		go func() { exited <- wait() }()
+	}
 	for time.Now().Before(waitUntil) {
 		// The child is gone: nothing more will answer for it. A spawn that
 		// could not bind ends here in well under a second instead of after
 		// the whole wait, and the log says why.
-		select {
-		case werr := <-exited:
-			return ServerState{}, noteStartFailure(stateDir, cfg, fmt.Errorf("fleet: server exited at startup (%v); see %s%s", exitText(werr), LogPath(stateDir), logTail(LogPath(stateDir))))
-		default:
+		if wait != nil {
+			select {
+			case werr := <-exited:
+				return ServerState{}, noteStartFailure(stateDir, cfg, fmt.Errorf("fleet: server exited at startup (%v); see %s%s", exitText(werr), LogPath(stateDir), logTail(LogPath(stateDir))))
+			default:
+			}
 		}
-		if st, serr := ReadServerState(stateDir); serr == nil && st.PID == pid {
-			if readyState(ctx, stateDir, cfg, st, pid) {
+		if st, serr := ReadServerState(stateDir); serr == nil && (pid == 0 || st.PID == pid) {
+			if readyState(ctx, stateDir, cfg, st, st.PID) {
 				clearStartFailure(stateDir)
 				st.StartedByThisCall = true
 				return st, nil
 			}
 		}
+		if wait != nil {
+			select {
+			case werr := <-exited:
+				return ServerState{}, noteStartFailure(stateDir, cfg, fmt.Errorf("fleet: server exited at startup (%v); see %s%s", exitText(werr), LogPath(stateDir), logTail(LogPath(stateDir))))
+			case <-ctx.Done():
+				return ServerState{}, ctx.Err()
+			case <-time.After(50 * time.Millisecond):
+				continue
+			}
+		}
 		select {
-		case werr := <-exited:
-			return ServerState{}, noteStartFailure(stateDir, cfg, fmt.Errorf("fleet: server exited at startup (%v); see %s%s", exitText(werr), LogPath(stateDir), logTail(LogPath(stateDir))))
 		case <-ctx.Done():
 			return ServerState{}, ctx.Err()
 		case <-time.After(50 * time.Millisecond):
@@ -165,22 +190,35 @@ func EnsureServer(ctx context.Context, stateDir, version string) (ServerState, e
 // test: every run one more process, each the child of the last.
 var launcher = launchDetached
 
-func launchServer(exe, stateDir string, logf *os.File) (int, func() error, error) {
+func launchServer(exe, stateDir string, logf *os.File) (int, func() error, func(), error) {
 	return launcher(exe, stateDir, logf)
 }
 
-func launchDetached(exe, stateDir string, logf *os.File) (int, func() error, error) {
-	cmd := exec.Command(exe, "fleet-serve")
-	cmd.Env = append(os.Environ(), "INCODA_DIR="+stateDir)
-	cmd.Stdout = logf
-	cmd.Stderr = logf
-	cmd.Stdin = nil
-	detachDaemon(cmd)
-	if err := cmd.Start(); err != nil {
-		return 0, nil, err
+func launchDetached(exe, stateDir string, logf *os.File) (int, func() error, func(), error) {
+	// A fresh command for every attempt: an exec.Cmd can be started once,
+	// and a start refused with access denied still marks it as started.
+	build := func() *exec.Cmd {
+		cmd := exec.Command(exe, "fleet-serve")
+		cmd.Env = append(os.Environ(), "INCODA_DIR="+stateDir)
+		cmd.Stdout = logf
+		cmd.Stderr = logf
+		cmd.Stdin = nil
+		return cmd
 	}
-	return cmd.Process.Pid, cmd.Wait, nil
+	cmd, cleanup, err := startDetached(build)
+	if err != nil {
+		return 0, nil, nil, err
+	}
+	if cmd == nil {
+		// Started by the Task Scheduler: not our child, so there is no pid
+		// to publish and no exit to wait for. The server publishes its own
+		// pid in server.json and the caller polls for that.
+		return 0, nil, cleanup, nil
+	}
+	return cmd.Process.Pid, cmd.Wait, nil, nil
 }
+
+const schedulerStartDelay = 400 * time.Millisecond
 
 // exitText names how a child ended, for the startup error.
 func exitText(err error) string {

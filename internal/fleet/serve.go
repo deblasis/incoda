@@ -13,6 +13,15 @@ import (
 // it from the hidden `fleet-serve` command that EnsureServer spawns; a person
 // can also run it under their own supervisor.
 func Serve(ctx context.Context, stateDir, version string, stderr io.Writer) error {
+	// First act: remove whatever launching us left behind. On Windows a
+	// start from inside a session job goes through the Task Scheduler, which
+	// leaves a task definition and a batch file; the launcher removes them
+	// once it sees us up, but it can be killed before that (an interrupted
+	// SSH session, a Ctrl-C). We are the one process that knows we started,
+	// so we tidy up ourselves and no launcher has to survive us.
+	if err := cleanLaunchResidue(stateDir, stderr); err != nil {
+		fmt.Fprintf(stderr, "fleet: could not remove the launcher's leftovers: %v\n", err)
+	}
 	cfg, err := LoadConfig(stateDir)
 	if err != nil {
 		return err
