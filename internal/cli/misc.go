@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"context"
 	"errors"
 	"flag"
 	"fmt"
@@ -13,6 +14,7 @@ import (
 	"time"
 
 	"github.com/deblasis/incoda/internal/colorize"
+	"github.com/deblasis/incoda/internal/fleet"
 	"github.com/deblasis/incoda/internal/lane"
 	"github.com/deblasis/incoda/internal/lockfile"
 	"github.com/deblasis/incoda/internal/machine"
@@ -36,6 +38,7 @@ func cmdWatch(args []string, stdout, stderr io.Writer) error {
 	once := fs.Bool("once", false, "paint the plain view once and exit")
 	plain := fs.Bool("plain", false, "repaint the plain status text instead of the interactive screen; implied by --once or a non-terminal stdout")
 	events := fs.Int("events", 5, "how many recent log events to show")
+	peer := fs.String("peer", "", "start on this discovered peer; the remote view is read-only")
 	noColor := fs.Bool("no-color", false, "never emit ANSI color, even on a terminal (the NO_COLOR environment variable does the same)")
 	if err := fs.Parse(args); err != nil {
 		return &usageError{msg: "bad flags for watch"}
@@ -43,7 +46,14 @@ func cmdWatch(args []string, stdout, stderr io.Writer) error {
 	if *interval <= 0 {
 		return usagef("--interval must be positive")
 	}
+	// --peer is a screen source. In plain or --once mode there is no peer
+	// source to switch to, and the flag used to be read and then ignored, so
+	// `watch --peer X --once` printed this machine and exited 0.
+	if strings.TrimSpace(*peer) != "" && (*once || *plain || *all || !colorize.IsTerminal(stdout)) {
+		return usagef("--peer needs the interactive screen; to read a peer without one: incoda peers %s", strings.TrimSpace(*peer))
+	}
 	if !*once && !*plain && !*all && colorize.IsTerminal(stdout) {
+		ensureFleetServer(stderr)
 		dir, _, err := readState()
 		if err != nil {
 			return err
@@ -60,7 +70,25 @@ func cmdWatch(args []string, stdout, stderr io.Writer) error {
 			}
 		}
 		v, _, _ := versionInfo()
-		if err := tui.Run(tui.Options{Dir: dir, Version: v, Key: key, Interval: *interval, Events: max(*events, 8), NoColor: *noColor}); err != nil {
+		opts := tui.Options{Dir: dir, Version: v, Key: key, Interval: *interval, Events: max(*events, 8), NoColor: *noColor, StartPeer: *peer}
+		if cfg, err := fleet.LoadConfig(dir); err == nil {
+			opts.Sources = watchSources(cfg, v, max(*events, 8))
+		}
+		if strings.TrimSpace(*peer) != "" {
+			found := false
+			for _, src := range opts.Sources {
+				if strings.EqualFold(src.Name, strings.TrimSpace(*peer)) {
+					found = true
+					break
+				}
+			}
+			// New leaves the source at local when no source matches, which is
+			// right for a missing flag and wrong for a name that was given.
+			if !found {
+				return usagef("no reachable peer named %q; run incoda peers to see what is discoverable", strings.TrimSpace(*peer))
+			}
+		}
+		if err := tui.Run(opts); err != nil {
 			return exitWith(ExitState, "watch: %v", err)
 		}
 		return nil
@@ -98,6 +126,43 @@ func cmdWatch(args []string, stdout, stderr io.Writer) error {
 	}
 }
 
+// watchSources is the local instance plus every reachable peer, each with
+// its own loader. Discovery runs once at launch; a peer that appears later
+// needs a restart of the watch screen.
+func watchSources(cfg fleet.Config, version string, events int) []tui.Source {
+	local := tui.Source{Name: fleet.PeerName()}
+	if !cfg.Enabled && len(cfg.Peers) == 0 {
+		return []tui.Source{local}
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
+	defer cancel()
+	d := fleet.Discover(ctx, cfg, fleet.PeerName(), fleet.DiscoverDeps{})
+	out := []tui.Source{local}
+	for _, pr := range d.Peers {
+		if !pr.Reachable {
+			continue
+		}
+		cand := pr.Candidate
+		src := tui.Source{
+			Name:   textsafe.Escape(pr.Name),
+			Remote: textsafe.Escape(cand.Address()),
+			Load: func() (*report.Report, error) {
+				lctx, lcancel := context.WithTimeout(context.Background(), 8*time.Second)
+				defer lcancel()
+				cl := fleet.NewClient(cand)
+				defer cl.Close()
+				rep, err := cl.Status(lctx)
+				if err != nil {
+					return nil, err
+				}
+				return fleet.SanitizeReport(rep), nil
+			},
+		}
+		out = append(out, src)
+	}
+	return out
+}
+
 // clearScreen uses the ANSI sequence rather than shelling out to cls/clear.
 // Windows 10+ consoles and every Unix terminal understand it; when output is a
 // pipe it is harmless noise that `--once` avoids anyway.
@@ -111,6 +176,7 @@ func cmdQueues(args []string, stdout, stderr io.Writer) error {
 	if err := fs.Parse(args); err != nil {
 		return &usageError{msg: "bad flags for queues"}
 	}
+	ensureFleetServer(stderr)
 	dir, v, err := readState()
 	if err != nil {
 		return err
@@ -125,6 +191,9 @@ func cmdQueues(args []string, stdout, stderr io.Writer) error {
 	fmt.Fprintf(stdout, "%s %s  %s\n", p.Dim("state dir:"), dir, p.Dim("("+stateDirSource()+")"))
 	if len(keys) == 0 {
 		fmt.Fprintln(stdout, p.Dim("no queues have state on this machine yet"))
+		if v, ok := remoteView(context.Background()); ok {
+			renderRemoteQueues(stdout, p, v)
+		}
 		return nil
 	}
 	mode := lane.Existing
@@ -161,6 +230,9 @@ func cmdQueues(args []string, stdout, stderr io.Writer) error {
 			desc = "  " + p.Dim(snap.Config.Description)
 		}
 		fmt.Fprintf(stdout, "  %s %s%s\n", fmt.Sprintf("%-24s", k), state, desc)
+	}
+	if v, ok := remoteView(context.Background()); ok {
+		renderRemoteQueues(stdout, p, v)
 	}
 	return nil
 }

@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -8,6 +9,7 @@ import (
 	"time"
 
 	"github.com/deblasis/incoda/internal/colorize"
+	"github.com/deblasis/incoda/internal/fleet"
 	"github.com/deblasis/incoda/internal/joblog"
 	"github.com/deblasis/incoda/internal/jobstatus"
 	"github.com/deblasis/incoda/internal/lane"
@@ -38,6 +40,7 @@ func cmdStatus(args []string, stdout, stderr io.Writer) error {
 	if err := fs.Parse(args); err != nil {
 		return &usageError{msg: "bad flags for status"}
 	}
+	ensureFleetServer(stderr)
 	rep, err := buildReport(*queue, *all, *events)
 	if err != nil {
 		return err
@@ -45,15 +48,29 @@ func cmdStatus(args []string, stdout, stderr io.Writer) error {
 	if !*asJSON {
 		printBanner(stderr, rep.Banner)
 	}
+	v, hasRemote := remoteView(context.Background())
 	if *asJSON {
 		// The record is part of the machine-readable report for anyone
 		// who asks - the same open view a human reader gets.
 		fillProgramStatus(rep)
+		// `fleet` is additive: an existing consumer of the report sees the
+		// same fields and one new object only when remote work exists.
+		out := struct {
+			*Report
+			Fleet *fleet.RemoteView `json:"fleet,omitempty"`
+		}{Report: rep}
+		if hasRemote {
+			out.Fleet = &v
+		}
 		enc := json.NewEncoder(stdout)
 		enc.SetIndent("", "  ")
-		return enc.Encode(rep)
+		return enc.Encode(out)
 	}
-	renderReport(stdout, paletteFor(stdout, *noColor), rep, nil)
+	p := paletteFor(stdout, *noColor)
+	renderReport(stdout, p, rep, nil)
+	if hasRemote {
+		renderRemoteJobs(stdout, p, v)
+	}
 	return nil
 }
 
@@ -76,6 +93,12 @@ func fillProgramStatus(rep *Report) {
 }
 
 func fillEntryProgramStatus(e *lane.Entry, laneDir string) {
+	// A remote report has no local lane directory. An empty one must not
+	// become a relative path under the controller's working directory.
+	if laneDir == "" {
+		e.ProgramStatus = nil
+		return
+	}
 	if !e.Ticket.PTY || e.PayloadError != "" {
 		e.ProgramStatus = nil
 		return
@@ -239,6 +262,11 @@ func (f *statusFollowers) sweep(rep *Report) {
 // appended bytes; a one-shot render reads the whole log, so a record
 // survives however much output was written after it.
 func programStatus(laneDir string, e lane.Entry, follow *statusFollowers) (osc7501.Record, bool) {
+	// See fillEntryProgramStatus: no local lane directory means no local job
+	// file, and joining "" would read a relative jobs/ path on this machine.
+	if laneDir == "" {
+		return osc7501.Record{}, false
+	}
 	if !e.Ticket.PTY || e.PayloadError != "" {
 		return osc7501.Record{}, false
 	}

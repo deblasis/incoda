@@ -4,6 +4,7 @@ import (
 	"io"
 	"os"
 	"runtime"
+	"strings"
 	"testing"
 )
 
@@ -54,5 +55,19 @@ func TestRunLeavesOwnEnvironmentAlone(t *testing.T) {
 	}
 	if v, ok := os.LookupEnv("INCODA_HELD"); ok {
 		t.Fatalf("incoda set INCODA_HELD=%q on itself", v)
+	}
+}
+
+// The job must not see the fleet marker path: a job that deletes its own
+// marker could make an exit 120 look like a lane refusal.
+func TestChildEnvHidesTheFleetMarker(t *testing.T) {
+	got := childEnv([]string{"PATH=/bin", "INCODA_FLEET_ACQUIRED=C:/x/a.acquired", "INCODA_HELD=old"}, "builds=1-2")
+	for _, kv := range got {
+		if strings.HasPrefix(kv, "INCODA_FLEET_ACQUIRED=") {
+			t.Fatalf("the marker path reached the job: %v", got)
+		}
+	}
+	if !strings.Contains(strings.Join(got, "\n"), "INCODA_HELD=builds=1-2") {
+		t.Fatalf("the held set must still be rewritten: %v", got)
 	}
 }

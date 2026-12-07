@@ -18,6 +18,7 @@ import (
 	"github.com/deblasis/incoda/internal/child"
 	"github.com/deblasis/incoda/internal/colorize"
 	"github.com/deblasis/incoda/internal/fixline"
+	"github.com/deblasis/incoda/internal/fleet"
 	"github.com/deblasis/incoda/internal/held"
 	"github.com/deblasis/incoda/internal/joblog"
 	"github.com/deblasis/incoda/internal/jobstatus"
@@ -43,6 +44,11 @@ func cmdRun(args []string, _, stderr io.Writer) error {
 	// One --wait budget, measured from the start of the command, covers
 	// the machine.lock and migration waits and every lane (spec 2.4).
 	start := time.Now()
+	// A fleet-dispatched run is told where to leave proof that it acquired
+	// its lanes. The peer uses that to tell a run the lane refused (exit 120
+	// before any acquisition) from a job that ran and itself exited 120;
+	// the exit code alone cannot.
+	fleetAcquiredFile := strings.TrimSpace(os.Getenv("INCODA_FLEET_ACQUIRED"))
 	fs := newFlagSet("run", stderr)
 	queue := fs.String("queue", "", "queue key, or a comma-separated list to hold several at once (defaults to $INCODA_QUEUE)")
 	slots := fs.Int("slots", 0, "concurrent holders permitted on this queue; 0 takes the queue's configured slots, else 1; on a queue whose config sets a count, a disagreeing value is refused")
@@ -65,11 +71,14 @@ func cmdRun(args []string, _, stderr io.Writer) error {
 	pool := &poolsValue{}
 	fs.Var(pool, "pool", "take only these of each named project key's linked pools (comma-separated); on an unlinked key, a set equal to its suggestion becomes its first link")
 	fs.Var(pool, "pools", "alias of --pool")
+	on := fs.String("on", "", "dispatch to a discovered peer instead of running here")
+	remoteDir := fs.String("dir", "", "with --on: the working directory on the peer (absolute; required)")
 	pty := fs.Bool("pty", runtime.GOOS == "windows",
 		"run the job inside a Windows pseudo-console (ConPTY): the job sees a TTY, so it may colour its output, draw progress bars, or wait on a prompt where the pipe path would have failed fast; its merged output is teed to a per-job file readable live with `incoda attach --queue KEY --pid N`. Default ON on Windows; --pty=false runs the job on pipes")
 
 	fs.Usage = func() {
-		fmt.Fprintf(stderr, "usage: incoda run --queue KEY[,KEY...] [--pool P,P] [--slots N] [--exclusive] [--max-cpu PCT] [--idle-for DUR] [--max-run DUR] [--stall DUR] [--wait DUR] [--reason TEXT] [--owner WHO] [--pty=false] [--trust-tripwires] [--] <cmd...>\n\n")
+		fmt.Fprintf(stderr, "usage: incoda run --queue KEY[,KEY...] [--pool P,P] [--slots N] [--exclusive] [--max-cpu PCT] [--idle-for DUR] [--max-run DUR] [--stall DUR] [--wait DUR] [--reason TEXT] [--owner WHO] [--pty=false] [--trust-tripwires] [--] <cmd...>\n")
+		fmt.Fprintf(stderr, "       incoda run --on PEER --dir DIR <same flags> [--] <cmd...>\n\n")
 		fmt.Fprintf(stderr, "Runs without --max-cpu bypass the load gate entirely; a gated run shares its --wait budget between queueing and waiting for idle (expiry exits 121).\n")
 		fmt.Fprintf(stderr, "A job ended by --max-run exits 131 and one ended by --stall exits 132; the release line in lane.log records which limit fired.\n\n")
 		fs.PrintDefaults()
@@ -130,6 +139,56 @@ func cmdRun(args []string, _, stderr io.Writer) error {
 	if err != nil {
 		return err
 	}
+	if *on != "" {
+		if strings.TrimSpace(*remoteDir) == "" {
+			return usagef("run --on needs --dir: the working directory on the peer, absolute, e.g. --dir C:/builds/project")
+		}
+		ownerName := strings.TrimSpace(*owner)
+		if ownerName == "" {
+			ownerName = "fleet@" + fleet.HostName()
+		}
+		// A flag with no field in the request would be dropped on the way to the
+		// peer, and the job that ran would not be the one the caller described.
+		// Each is refused by name, as --pty was.
+		var uncarriable []string
+		fs.Visit(func(f *flag.Flag) {
+			switch f.Name {
+			case "pty", "quiet", "poll", "trust-tripwires":
+				uncarriable = append(uncarriable, "--"+f.Name)
+			}
+		})
+		if len(uncarriable) > 0 {
+			return usagef("run --on cannot carry %s: the peer builds its own command line; drop the flag or run the job locally", strings.Join(uncarriable, ", "))
+		}
+		params := remoteRunParams{
+			Peer: *on, Dir: *remoteDir, Keys: keys,
+			Slots: *slots, Exclusive: *exclusive,
+			Reason: *reason, Owner: ownerName, Command: argv,
+		}
+		if maxCPUGiven {
+			params.MaxCPUPct = *maxCPU
+			if idleFor.set {
+				params.IdleFor = idleFor.raw
+			}
+		}
+		if pool.set {
+			params.Pools = pool.keys
+		}
+		if wait.set {
+			params.Wait = wait.raw
+		}
+		if maxRun.set {
+			params.MaxRun = maxRun.String()
+		}
+		if stall.set {
+			params.Stall = stall.String()
+		}
+		return dispatchRemote(context.Background(), params, stderr, p)
+	}
+	if *remoteDir != "" {
+		return usagef("--dir is only meaningful with --on PEER")
+	}
+	ensureFleetServer(stderr)
 	chain := procinfo.ParentChain()
 	dir, reg, err := mutatingState(start, wait.d, *poll, chain, stderr)
 	if err != nil {
@@ -961,6 +1020,13 @@ func cmdRun(args []string, _, stderr io.Writer) error {
 	own := make([]held.Entry, 0, len(toTake))
 	for _, pt := range toTake {
 		own = append(own, held.Entry{Key: pt.key, Ticket: pt.en.Name()})
+	}
+	// Every gate and every replan is behind us: the job is about to start.
+	// Writing the marker here, not on first acquisition, means a run that
+	// acquires and is later refused on a replan still reads as refused,
+	// because no job ever started.
+	if fleetAcquiredFile != "" {
+		_ = os.WriteFile(fleetAcquiredFile, nil, 0o600)
 	}
 	res, runErr := child.Run(argv, os.Stdin, os.Stdout, os.Stderr, stopGate.Done(), child.Options{
 		Env:      childEnv(held.Format(held.Merge(inherited.L, own))),

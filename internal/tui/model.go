@@ -58,6 +58,13 @@ type Options struct {
 	Load     func() (*report.Report, error)
 	Now      func() time.Time
 
+	// Sources are the switchable views: the local instance first, then the
+	// peers this machine can reach. Each carries its own loader, so switching
+	// never blocks the screen on a fresh discovery. StartPeer selects one by
+	// name at launch; empty starts local.
+	Sources   []Source
+	StartPeer string
+
 	// PtyRead drains the job file past offset to its end; the default
 	// reads the real capture. PtyAlive says whether the run process is
 	// still there. PtyExit reads the code the run recorded beside the
@@ -72,6 +79,14 @@ type Options struct {
 	// default writes it directly and the screen falls back to OSC 52 when it
 	// fails. A seam so selection tests never touch the real clipboard.
 	Clipboard func(string) error
+}
+
+// Source is one instance the watch screen can display. Remote is empty for
+// the local instance and carries the peer's address for a remote one.
+type Source struct {
+	Name   string
+	Remote string
+	Load   func() (*report.Report, error)
 }
 
 // participant is one row of the queue screen: a holder or a waiter.
@@ -252,6 +267,7 @@ type toast struct {
 // Messages.
 type (
 	reportMsg struct {
+		src int
 		rep *report.Report
 		err error
 	}
@@ -290,6 +306,9 @@ type Model struct {
 	loadErr error
 	width   int
 	height  int
+
+	sources []Source
+	src     int
 
 	qsel      int    // selected row in the overview
 	qtop      int    // first overview line on screen
@@ -346,11 +365,27 @@ func New(opt Options) Model {
 			return report.Build(dir, version, keys, key == "", events)
 		}
 	}
+	if len(opt.Sources) == 0 {
+		opt.Sources = []Source{{Name: "local", Load: opt.Load}}
+	}
+	for i := range opt.Sources {
+		if opt.Sources[i].Load == nil {
+			opt.Sources[i].Load = opt.Load
+		}
+	}
 	in := textinput.New()
 	in.Prompt = "reason: "
 	in.Placeholder = "why this job should stop (its owner will read this)"
 	in.CharLimit = 200
-	m := Model{opt: opt, st: newStyles(true), input: in, width: 100, height: 30, logs: map[string]*jobstatus.LogStatus{}}
+	m := Model{opt: opt, st: newStyles(true), input: in, width: 100, height: 30, logs: map[string]*jobstatus.LogStatus{}, sources: opt.Sources}
+	if opt.StartPeer != "" {
+		for i, src := range opt.Sources {
+			if strings.EqualFold(src.Name, opt.StartPeer) {
+				m.src = i
+				break
+			}
+		}
+	}
 	if opt.Key != "" {
 		m.single = true
 		m.key = opt.Key
@@ -381,10 +416,46 @@ func (m Model) Init() tea.Cmd {
 }
 
 func (m Model) load() tea.Cmd {
+	src := m.src
 	return func() tea.Msg {
-		rep, err := m.opt.Load()
-		return reportMsg{rep: rep, err: err}
+		rep, err := m.sources[src].Load()
+		return reportMsg{src: src, rep: rep, err: err}
 	}
+}
+
+// remote says the current source is a peer, not this machine. It drives the
+// header badge and turns the destructive keys off.
+func (m Model) remote() bool { return m.src > 0 && m.src < len(m.sources) }
+
+func (m Model) source() Source {
+	if m.src >= 0 && m.src < len(m.sources) {
+		return m.sources[m.src]
+	}
+	return Source{Name: "local", Load: m.opt.Load}
+}
+
+// switchSource cycles local and discovered peers. A stale report is cleared
+// immediately, so the screen never shows one instance's queues under another
+// instance's name.
+func (m Model) switchSource(delta int) (tea.Model, tea.Cmd) {
+	if len(m.sources) < 2 {
+		m.say("no other incoda instances discovered", true)
+		return m, nil
+	}
+	m.src = (m.src + delta + len(m.sources)) % len(m.sources)
+	m.rep = nil
+	m.loadErr = nil
+	m.key = ""
+	m.qsel, m.psel, m.ptop = 0, 0, 0
+	m.pty = nil
+	m.pending = nil
+	m.screen = screenOverview
+	label := "LOCAL " + m.source().Name
+	if m.remote() {
+		label = "REMOTE " + m.source().Name + " (read-only)"
+	}
+	m.say("viewing "+label, false)
+	return m, m.load()
 }
 
 func (m Model) tick() tea.Cmd {
@@ -437,6 +508,11 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.st = newStyles(msg.IsDark())
 		return m, nil
 	case reportMsg:
+		if msg.src != m.src {
+			// A load that finished after a peer switch belongs to the old
+			// source; drawing it under the new name would be a lie.
+			return m, nil
+		}
 		if msg.err != nil {
 			m.loadErr = msg.err
 		} else {
@@ -595,6 +671,10 @@ func (m Model) key_(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 				m.ptop = 0
 				m.screen = screenQueue
 			}
+		case "p":
+			return m.switchSource(1)
+		case "P", "shift+p":
+			return m.switchSource(-1)
 		case "r":
 			return m, m.load()
 		case "?":
@@ -619,10 +699,18 @@ func (m Model) key_(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		case "down", "tab":
 			m.psel++
 		case "enter", "right", "l":
+			if m.remote() {
+				m.say("remote pty output lives on the peer: incoda peers "+m.source().Name+" --job <id>", true)
+				return m, nil
+			}
 			if p := m.participantAt(m.psel); p != nil {
 				return m.openPty(p)
 			}
 		case "k", "K", "shift+k":
+			if m.remote() {
+				m.say("remote view is read-only; kill from: incoda kill --on "+m.source().Name+" ...", true)
+				return m, nil
+			}
 			if p := m.participantAt(m.psel); p != nil {
 				m.killSeq++
 				m.pending = &pendingKill{key: m.key, pid: p.entry.Ticket.PID, forcing: k != "k", seq: m.killSeq}
@@ -630,6 +718,10 @@ func (m Model) key_(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 				m.screen = screenKillPrompt
 				return m, m.input.Focus()
 			}
+		case "p":
+			return m.switchSource(1)
+		case "P", "shift+p":
+			return m.switchSource(-1)
 		case "r":
 			return m, m.load()
 		case "?":

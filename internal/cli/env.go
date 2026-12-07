@@ -35,7 +35,10 @@ func childEnv(base []string, held string) []string {
 	out := make([]string, 0, len(base)+1)
 	for _, kv := range base {
 		k, _, _ := strings.Cut(kv, "=")
-		if envKeyEqual(k, "INCODA_HELD") {
+		// INCODA_HELD is rewritten for the child. INCODA_FLEET_ACQUIRED is
+		// the run's own bookkeeping: the job must not see the marker path,
+		// or a job could delete it and make its own exit 120 look refused.
+		if envKeyEqual(k, "INCODA_HELD") || envKeyEqual(k, "INCODA_FLEET_ACQUIRED") {
 			continue
 		}
 		out = append(out, kv)

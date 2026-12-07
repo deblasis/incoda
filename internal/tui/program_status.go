@@ -25,6 +25,16 @@ func statusKey(queue, file string) string { return queue + "\x00" + file }
 // Any pty job gets a status. The status carries text the job wrote, and
 // the capture view is open to everyone, so the row hides nothing.
 func (m *Model) refreshStatus(rep *report.Report) {
+	// A remote report carries no local job captures. Following them would
+	// read this machine's files for another machine's queue, so the remote
+	// screens show what the peer's report says and nothing derived locally.
+	if m.remote() {
+		for k := range m.logs {
+			delete(m.logs, k)
+		}
+		m.status = map[string]osc7501.Record{}
+		return
+	}
 	seen := map[string]bool{}
 	next := map[string]osc7501.Record{}
 	if rep != nil {
