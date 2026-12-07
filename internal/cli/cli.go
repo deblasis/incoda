@@ -102,7 +102,8 @@ exit codes:
   131      run: the job held the lane past --max-run and was killed (stderr and the
            release line in lane.log say so)
   132      run: the job tree used no CPU time for --stall and was killed
-  133      fleet: the peer refused control (remote control disabled, missing or wrong token)
+  133      fleet: the peer refused control (remote control disabled, missing or wrong
+           token) or answered a request with an error
   134      fleet: the peer did not answer (unreachable, timed out, or no fleet listener)
 
 run 'incoda <command> -h' for per-command flags.

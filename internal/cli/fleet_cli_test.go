@@ -8,6 +8,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strconv"
 	"strings"
 	"testing"
@@ -293,5 +294,181 @@ func TestStatusShowsRemoteJob(t *testing.T) {
 	}
 	if got.Fleet == nil || len(got.Fleet.Jobs) != 1 || got.Fleet.Jobs[0].State != "running" {
 		t.Fatalf("fleet json: %+v", got.Fleet)
+	}
+}
+
+func TestFleetAddRefusesASecondNameForOneAddress(t *testing.T) {
+	dir := setupFleet(t)
+	var out, errb bytes.Buffer
+	if code := Main([]string{"fleet", "add", "a", "127.0.0.1:47812"}, &out, &errb); code != 0 {
+		t.Fatalf("first add: %d %s", code, errb.String())
+	}
+	out.Reset()
+	errb.Reset()
+	code := Main([]string{"fleet", "add", "b", "127.0.0.1", "--port", "47812"}, &out, &errb)
+	if code != ExitUsage {
+		t.Fatalf("a second name for one address must be refused with 120, got %d: %s%s", code, out.String(), errb.String())
+	}
+	if !strings.Contains(errb.String()+out.String(), `"a"`) {
+		t.Fatalf("the refusal must name the peer that already holds the address: %s%s", out.String(), errb.String())
+	}
+	cfg, _ := fleet.LoadConfig(dir)
+	if len(cfg.Peers) != 1 || cfg.Peers[0].Name != "a" {
+		t.Fatalf("the refused entry must not be stored: %+v", cfg.Peers)
+	}
+}
+
+func TestFleetAddRefusesReservedPeerNames(t *testing.T) {
+	setupFleet(t)
+	for _, name := range []string{"local", "LOCAL", fleet.PeerName()} {
+		var out, errb bytes.Buffer
+		code := Main([]string{"fleet", "add", name, "127.0.0.1:47812"}, &out, &errb)
+		if code != ExitUsage {
+			t.Errorf("name %q must be refused with 120, got %d: %s%s", name, code, out.String(), errb.String())
+		}
+	}
+}
+
+func TestPeersStatusErrorIsARefusalNotUnreachable(t *testing.T) {
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /v1/health", func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`{"schema":1,"name":"half","version":"test","remote_control":false,"fleet":true}`))
+	})
+	mux.HandleFunc("GET /v1/status", func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusServiceUnavailable)
+		_, _ = w.Write([]byte(`{"error":"report failed","code":"report_failed"}`))
+	})
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+	_, ps, _ := net.SplitHostPort(srv.Listener.Addr().String())
+	port, _ := strconv.Atoi(ps)
+	setupFleet(t, fleet.Peer{Name: "half", Host: "127.0.0.1", Port: port})
+	var out, errb bytes.Buffer
+	code := Main([]string{"peers", "half", "--no-color"}, &out, &errb)
+	if code != ExitFleetRefused {
+		t.Fatalf("a peer that answered with an error is not unreachable: want %d, got %d: %s", ExitFleetRefused, code, errb.String())
+	}
+}
+
+// A config that breaks a cross-entry rule must stay repairable: LoadConfig
+// refuses it, but `fleet rm` is the command that fixes it and must still run.
+func TestBrokenPeerConfigStaysRepairable(t *testing.T) {
+	dir := setupFleet(t)
+	cfg, _ := fleet.ReadConfig(dir)
+	cfg.AddPeer(fleet.Peer{Name: "a", Host: "127.0.0.1", Port: 47812, Token: "tok"})
+	cfg.AddPeer(fleet.Peer{Name: "b", Host: "127.0.0.1", Port: 47812})
+	// Written past validation on purpose, as an older incoda or a hand edit
+	// would have left it.
+	raw, _ := json.Marshal(cfg)
+	if err := os.WriteFile(fleet.ConfigPath(dir), raw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fleet.LoadConfig(dir); err == nil {
+		t.Fatal("two names for one address must be refused on load")
+	}
+	var out, errb bytes.Buffer
+	if code := Main([]string{"fleet", "status"}, &out, &errb); code != 0 {
+		t.Fatalf("status must still run on a broken config: %d %s", code, errb.String())
+	}
+	if !strings.Contains(out.String(), "needs repair") {
+		t.Fatalf("status must say the config needs repair:\n%s", out.String())
+	}
+	out.Reset()
+	errb.Reset()
+	if code := Main([]string{"fleet", "rm", "b"}, &out, &errb); code != 0 {
+		t.Fatalf("rm must still run on a broken config: %d %s", code, errb.String())
+	}
+	got, err := fleet.LoadConfig(dir)
+	if err != nil || len(got.Peers) != 1 || got.Peers[0].Name != "a" || got.Peers[0].Token != "tok" {
+		t.Fatalf("after rm the config must load with the surviving peer and its token: %+v %v", got.Peers, err)
+	}
+}
+
+func fleetAddWithStdin(t *testing.T, dir, stdin string, args ...string) (int, string, string) {
+	t.Helper()
+	t.Setenv("INCODA_DIR", dir)
+	saved := os.Stdin
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	os.Stdin = r
+	t.Cleanup(func() { os.Stdin = saved })
+	go func() { _, _ = io.WriteString(w, stdin); _ = w.Close() }()
+	var out, errb bytes.Buffer
+	code := Main(append([]string{"fleet", "add"}, args...), &out, &errb)
+	return code, out.String(), errb.String()
+}
+
+func TestFleetAddReadsTokenFromStdin(t *testing.T) {
+	dir := setupFleet(t)
+	code, out, errb := fleetAddWithStdin(t, dir, "  abc123  \n", "lab", "100.86.19.61", "--token", "-")
+	if code != 0 {
+		t.Fatalf("add from stdin: %d %s%s", code, out, errb)
+	}
+	cfg, err := fleet.LoadConfig(dir)
+	if err != nil || len(cfg.Peers) != 1 || cfg.Peers[0].Token != "abc123" {
+		t.Fatalf("the token must come from stdin, trimmed: %+v %v", cfg.Peers, err)
+	}
+	if strings.Contains(errb, "argv") {
+		t.Fatalf("stdin must not draw the argv warning: %s", errb)
+	}
+	if strings.Contains(out, "abc123") {
+		t.Fatalf("the token must never be echoed: %s", out)
+	}
+}
+
+func TestFleetAddWarnsWhenTokenIsOnArgv(t *testing.T) {
+	dir := setupFleet(t)
+	var out, errb bytes.Buffer
+	t.Setenv("INCODA_DIR", dir)
+	code := Main([]string{"fleet", "add", "lab", "100.86.19.61", "--token", "abc123"}, &out, &errb)
+	if code != 0 {
+		t.Fatalf("add: %d %s", code, errb.String())
+	}
+	if !strings.Contains(errb.String(), "argv") {
+		t.Fatalf("a literal token must warn about argv: %s", errb.String())
+	}
+	if strings.Contains(errb.String()+out.String(), "abc123") {
+		t.Fatalf("the token must not be echoed back: %s%s", out.String(), errb.String())
+	}
+}
+
+func TestFleetAddWarnsPlaintextTokenOffTailnet(t *testing.T) {
+	for _, c := range []struct {
+		host   string
+		warned bool
+	}{
+		{"192.168.1.20", true},
+		{"127.0.0.1", false},
+		{"100.86.19.61", false},
+		{"[fd7a:115c:a1e0::1]", false},
+	} {
+		dir := setupFleet(t)
+		code, out, errb := fleetAddWithStdin(t, dir, "abc123\n", "lab", c.host, "--port", "47811", "--token", "-")
+		if code != 0 {
+			t.Fatalf("%s: add: %d %s%s", c.host, code, out, errb)
+		}
+		if got := strings.Contains(errb, "plaintext"); got != c.warned {
+			t.Errorf("%s: plaintext warning = %v, want %v: %s", c.host, got, c.warned, errb)
+		}
+		if strings.Contains(errb, "argv") {
+			t.Errorf("%s: a stdin token must not draw the argv warning: %s", c.host, errb)
+		}
+	}
+}
+
+func TestPrivateTransportHost(t *testing.T) {
+	yes := []string{"127.0.0.1", "::1", "100.64.0.1", "100.127.255.254", "fd7a:115c:a1e0::8d3b:f935", "[fd7a:115c:a1e0::1]"}
+	no := []string{"192.168.1.20", "100.63.255.255", "100.128.0.1", "fd7a:115c:a1e1::1", "8.8.8.8", "example.com", ""}
+	for _, h := range yes {
+		if !fleet.PrivateTransportHost(h) {
+			t.Errorf("%q is a confidential path", h)
+		}
+	}
+	for _, h := range no {
+		if fleet.PrivateTransportHost(h) {
+			t.Errorf("%q must warn", h)
+		}
 	}
 }

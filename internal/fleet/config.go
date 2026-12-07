@@ -110,9 +110,24 @@ func JobsDir(stateDir string) string { return filepath.Join(Dir(stateDir), "jobs
 // LogPath is the detached server's log.
 func LogPath(stateDir string) string { return filepath.Join(Dir(stateDir), "server.log") }
 
-// LoadConfig reads the fleet configuration. A missing file is a disabled
-// fleet, not an error: fleet is opt-in.
+// LoadConfig reads and validates the fleet configuration. A missing file is
+// a disabled fleet, not an error: fleet is opt-in.
 func LoadConfig(stateDir string) (Config, error) {
+	c, err := ReadConfig(stateDir)
+	if err != nil {
+		return Config{}, err
+	}
+	if err := c.Validate(); err != nil {
+		return Config{}, fmt.Errorf("%s: %w", ConfigPath(stateDir), err)
+	}
+	return c, nil
+}
+
+// ReadConfig parses the fleet configuration without the cross-entry rules.
+// `fleet rm` and `fleet status` use it so a config that breaks one of those
+// rules (two peers on one address, a reserved name) can still be inspected
+// and repaired instead of locking every fleet command out with 122.
+func ReadConfig(stateDir string) (Config, error) {
 	path := ConfigPath(stateDir)
 	b, err := os.ReadFile(path)
 	if errors.Is(err, os.ErrNotExist) {
@@ -130,9 +145,6 @@ func LoadConfig(stateDir string) (Config, error) {
 	}
 	if c.Schema != Schema {
 		return Config{}, fmt.Errorf("%s: unsupported fleet config schema %d (this incoda speaks %d)", path, c.Schema, Schema)
-	}
-	if err := c.Validate(); err != nil {
-		return Config{}, fmt.Errorf("%s: %w", path, err)
 	}
 	return c, nil
 }
@@ -156,10 +168,30 @@ func SaveConfig(stateDir string, c Config) error {
 	return atomicfile.Write(ConfigPath(stateDir), b, 0o600)
 }
 
+// ReservedPeerNames are the names a manual peer may not take: `local`
+// always, because `incoda peers local` is this machine's own view, and
+// whatever the caller says this machine is called.
+func ReservedPeerNames(self string) []string {
+	return []string{"local", strings.TrimSpace(self)}
+}
+
 // Validate refuses a config that would make discovery ambiguous or bind an
 // invalid address. Unknown/extra JSON fields are tolerated for forward
 // compatibility.
+//
+// Two manual entries may not share an address under different names: the
+// merge keeps one row per address, so the second would silently hide the
+// first, and `fleet add` would still report success for it.
 func (c Config) Validate() error {
+	return c.validate(nil)
+}
+
+// ValidateWithSelf is Validate plus the reserved names of this machine.
+func (c Config) ValidateWithSelf(self string) error {
+	return c.validate(ReservedPeerNames(self))
+}
+
+func (c Config) validate(reserved []string) error {
 	if c.Port != 0 && (c.Port < 1 || c.Port > 65535) {
 		return fmt.Errorf("fleet port %d is outside 1-65535", c.Port)
 	}
@@ -176,6 +208,13 @@ func (c Config) Validate() error {
 		}
 	}
 	seen := map[string]bool{}
+	byAddr := map[string]string{}
+	reservedNames := map[string]bool{}
+	for _, r := range reserved {
+		if r != "" {
+			reservedNames[strings.ToLower(r)] = true
+		}
+	}
 	for i, p := range c.Peers {
 		if strings.TrimSpace(p.Name) == "" {
 			return fmt.Errorf("fleet peer %d has no name", i+1)
@@ -197,6 +236,20 @@ func (c Config) Validate() error {
 			return fmt.Errorf("fleet peer name %q is listed twice", p.Name)
 		}
 		seen[key] = true
+		if reservedNames[key] {
+			return fmt.Errorf("fleet peer name %q is reserved: it names this machine's own view; choose another name", p.Name)
+		}
+		port := p.Port
+		if port == 0 {
+			port = c.EffectivePort()
+		}
+		addr := hostPortKey(p.Host, port)
+		if addr != "" {
+			if owner, taken := byAddr[addr]; taken {
+				return fmt.Errorf("fleet peer %q has the same address as %q; one address is one peer (remove one, or give them different ports)", p.Name, owner)
+			}
+			byAddr[addr] = p.Name
+		}
 	}
 	return nil
 }

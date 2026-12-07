@@ -14,7 +14,9 @@ import (
 	"strings"
 	"time"
 
+	"github.com/deblasis/incoda/internal/lane"
 	"github.com/deblasis/incoda/internal/report"
+	"github.com/deblasis/incoda/internal/textsafe"
 )
 
 // maxBody bounds every response the client will read. A peer is trusted for
@@ -188,6 +190,7 @@ func (c *Client) do(ctx context.Context, method, path string, in, out any) error
 		if ae.Message == "" {
 			ae.Message = strings.TrimSpace(string(b))
 		}
+		ae.Message = textsafe.Escape(ae.Message)
 		return ae
 	}
 	if out == nil {
@@ -220,8 +223,25 @@ func (c *Client) Status(ctx context.Context) (*report.Report, error) {
 // accepted it; the job keeps running on the peer.
 func (c *Client) Run(ctx context.Context, req RunRequest) (RunResult, error) {
 	var res RunResult
-	err := c.do(ctx, http.MethodPost, "/v1/run", req, &res)
-	return res, err
+	if err := c.do(ctx, http.MethodPost, "/v1/run", req, &res); err != nil {
+		return RunResult{}, err
+	}
+	// A peer decides what a job is called; the controller decides what it is
+	// willing to print and store. A job id that is not a safe path component,
+	// a non-positive pid or a queue that is not a key is refused as a result,
+	// never recorded as started work.
+	if !ValidJobID(res.Job) {
+		return RunResult{}, &APIError{Status: http.StatusBadGateway, Code: "bad_result", Message: "peer returned a job id that is not valid"}
+	}
+	if res.PID <= 0 {
+		return RunResult{}, &APIError{Status: http.StatusBadGateway, Code: "bad_result", Message: "peer returned a non-positive pid"}
+	}
+	for _, k := range strings.Split(res.Queue, ",") {
+		if err := lane.ValidateKey(strings.TrimSpace(k)); err != nil {
+			return RunResult{}, &APIError{Status: http.StatusBadGateway, Code: "bad_result", Message: "peer returned a queue that is not a key"}
+		}
+	}
+	return res, nil
 }
 
 // Kill asks the peer to stop a participant.
@@ -272,6 +292,7 @@ func (c *Client) outputText(ctx context.Context, job string, dst *bytes.Buffer) 
 		if json.Unmarshal(b, &e) == nil && e.Error != "" {
 			ae.Message, ae.Code = e.Error, e.Code
 		}
+		ae.Message = textsafe.Escape(ae.Message)
 		return ae
 	}
 	dst.Write(b)

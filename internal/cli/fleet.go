@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"os"
 	"os/signal"
 	"strconv"
 	"strings"
@@ -42,7 +43,10 @@ func cmdFleet(args []string, stdout, stderr io.Writer) error {
 	if err != nil {
 		return exitWith(ExitState, "cannot resolve state directory: %v", err)
 	}
-	cfg, err := fleet.LoadConfig(dir)
+	// Parsed without the cross-entry rules so `status` and `rm` can run on a
+	// config that breaks one; every other subcommand validates before it
+	// writes, and SaveConfig validates again.
+	cfg, err := fleet.ReadConfig(dir)
 	if err != nil {
 		return exitWith(ExitState, "%v", err)
 	}
@@ -51,6 +55,9 @@ func cmdFleet(args []string, stdout, stderr io.Writer) error {
 
 	switch sub {
 	case "status":
+		if err := cfg.ValidateWithSelf(fleet.PeerName()); err != nil {
+			fmt.Fprintf(stdout, "config needs repair (incoda fleet rm NAME): %v\n", err)
+		}
 		return fleetStatus(ctx, dir, cfg, stdout)
 	case "enable", "disable":
 		cfg.SetEnabled(sub == "enable")
@@ -66,8 +73,12 @@ func cmdFleet(args []string, stdout, stderr io.Writer) error {
 			}
 			fmt.Fprintf(stdout, "fleet: listening on %s\n", strings.Join(st.Addrs, ", "))
 		} else {
-			if err := fleet.StopServer(ctx, dir); err != nil {
+			stopped, err := fleet.StopServer(ctx, dir)
+			switch {
+			case err != nil:
 				fmt.Fprintf(stderr, "fleet: server did not stop: %v\n", err)
+			case !stopped:
+				fmt.Fprintln(stderr, "fleet: no server of this instance was listening")
 			}
 		}
 		return nil
@@ -111,7 +122,7 @@ func cmdFleet(args []string, stdout, stderr io.Writer) error {
 	case "bind":
 		return fleetBind(dir, &cfg, rest, stdout)
 	case "add":
-		return fleetAdd(dir, &cfg, rest, stdout)
+		return fleetAdd(dir, &cfg, rest, stdout, stderr)
 	case "rm":
 		if len(rest) != 1 {
 			return usagef("fleet rm needs one peer name")
@@ -143,8 +154,14 @@ func cmdFleet(args []string, stdout, stderr io.Writer) error {
 		fmt.Fprintf(stdout, "fleet: listening on %s (pid %d)\n", strings.Join(st.Addrs, ", "), st.PID)
 		return nil
 	case "stop":
-		if err := fleet.StopServer(ctx, dir); err != nil {
+		stopped, err := fleet.StopServer(ctx, dir)
+		if err != nil {
 			return exitWith(ExitPeerUnreachable, "%v", err)
+		}
+		if !stopped {
+			// Not an error: the goal state, nothing listening, is already true.
+			fmt.Fprintln(stdout, "fleet: nothing to stop, no server of this instance was listening")
+			return nil
 		}
 		fmt.Fprintln(stdout, "fleet: stopped")
 		return nil
@@ -233,9 +250,9 @@ func fleetBind(dir string, cfg *fleet.Config, args []string, stdout io.Writer) e
 	return nil
 }
 
-func fleetAdd(dir string, cfg *fleet.Config, args []string, stdout io.Writer) error {
+func fleetAdd(dir string, cfg *fleet.Config, args []string, stdout, stderr io.Writer) error {
 	fs := newFlagSet("fleet add", stdout)
-	token := fs.String("token", "", "the peer's token, required for remote control")
+	token := fs.String("token", "", "the peer's token, required for remote control; '-' reads it from stdin so it never appears in the command line")
 	portFlag := fs.Int("port", 0, "the peer's fleet port (defaults to this instance's port)")
 	// `incoda fleet add hermes 100.0.0.2 --token X` reads naturally; Go's
 	// flag package would treat everything after the host as positional.
@@ -273,15 +290,38 @@ func fleetAdd(dir string, cfg *fleet.Config, args []string, stdout io.Writer) er
 	if port == 0 {
 		port = cfg.EffectivePort()
 	}
-	cfg.AddPeer(fleet.Peer{Name: name, Host: host, Port: port, Token: strings.TrimSpace(*token)})
+	var tok string
+	onArgv := false
+	switch {
+	case *token == "-":
+		line, err := io.ReadAll(io.LimitReader(os.Stdin, 1024))
+		if err != nil {
+			return exitWith(ExitState, "reading the token from stdin: %v", err)
+		}
+		tok = strings.TrimSpace(string(line))
+	case *token != "":
+		tok, onArgv = strings.TrimSpace(*token), true
+	}
+	cfg.AddPeer(fleet.Peer{Name: name, Host: host, Port: port, Token: tok})
+	// Checked before anything is written, and as a usage error: the caller
+	// asked for a peer this config cannot hold, and nothing else changed.
+	if err := cfg.ValidateWithSelf(fleet.PeerName()); err != nil {
+		return usagef("%v", err)
+	}
 	if err := fleet.SaveConfig(dir, *cfg); err != nil {
 		return exitWith(ExitState, "%v", err)
 	}
 	cred := "read-only until a token is added"
-	if strings.TrimSpace(*token) != "" {
+	if tok != "" {
 		cred = "token configured"
 	}
 	fmt.Fprintf(stdout, "peer %q at %s:%d (%s)\n", name, host, port, cred)
+	if onArgv {
+		fmt.Fprintln(stderr, "warning: the token was on this command's argv, so it is in the shell history and was visible to other processes; prefer --token - and pipe it")
+	}
+	if tok != "" && !fleet.PrivateTransportHost(host) {
+		fmt.Fprintf(stderr, "warning: %s is not loopback or a Tailscale address; the token crosses the network in plaintext HTTP on every request\n", host)
+	}
 	return nil
 }
 

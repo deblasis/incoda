@@ -47,6 +47,16 @@ func newHarness(t *testing.T, control bool, token string) *harness {
 	if err := SaveConfig(dir, cfg); err != nil {
 		t.Fatal(err)
 	}
+	// The server reads its token from the file on every check, so the
+	// harness writes one: the shape a real server always has.
+	if token != "" {
+		if err := os.MkdirAll(Dir(dir), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(TokenPath(dir), []byte(token+"\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
 	h := &harness{dir: dir, cfg: cfg, runner: &fakeRunner{
 		runRes: RunResult{Peer: "peer", Queue: "builds", Job: "0123456789abcdef", PID: 42, Started: "now"},
 		kill:   KillResult{ExitCode: 0, Output: "kill accepted\n"},
@@ -233,5 +243,44 @@ func TestListenAddrsPolicy(t *testing.T) {
 	got = ListenAddrs(cfg, nil)
 	if len(got) != 1 || got[0] != "127.0.0.1:5000" {
 		t.Fatalf("no tailnet: loopback only, got %v", got)
+	}
+}
+
+// Replacing the token file must revoke the old token without a restart: a
+// leaked token is rotated, not waited out.
+func TestReplacingTokenFileRevokesOldToken(t *testing.T) {
+	h := newHarness(t, true, "old-token")
+	if err := os.MkdirAll(Dir(h.dir), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	body := RunRequest{Queues: []string{"builds"}, Dir: t.TempDir(), Command: []string{"true"}}
+	remote := "100.64.0.50:9"
+	if rec := h.request(http.MethodPost, "/v1/run", remote, "old-token", body); rec.Code != 200 {
+		t.Fatalf("the configured token must work before rotation: %d %s", rec.Code, rec.Body)
+	}
+	if err := os.WriteFile(TokenPath(h.dir), []byte("new-token\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if rec := h.request(http.MethodPost, "/v1/run", remote, "old-token", body); rec.Code != http.StatusUnauthorized {
+		t.Fatalf("the old token must be revoked at once: %d %s", rec.Code, rec.Body)
+	}
+	if rec := h.request(http.MethodPost, "/v1/run", remote, "new-token", body); rec.Code != 200 {
+		t.Fatalf("the new token must work at once: %d %s", rec.Code, rec.Body)
+	}
+}
+
+// An emptied token file must refuse every token, including the one the
+// server started with: clearing the file is how an operator revokes all
+// remote control in a hurry.
+func TestEmptyTokenFileRefusesEveryToken(t *testing.T) {
+	h := newHarness(t, true, "startup-token")
+	if err := os.WriteFile(TokenPath(h.dir), []byte("\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	body := RunRequest{Queues: []string{"builds"}, Dir: t.TempDir(), Command: []string{"true"}}
+	for _, tok := range []string{"startup-token", "", "anything"} {
+		if rec := h.request(http.MethodPost, "/v1/run", "100.64.0.51:9", tok, body); rec.Code != http.StatusUnauthorized {
+			t.Fatalf("token %q must be refused with an empty token file: %d %s", tok, rec.Code, rec.Body)
+		}
 	}
 }

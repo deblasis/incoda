@@ -145,13 +145,23 @@ token. Without Tailscale, only manual peers work; there is no second
 discovery mechanism and no broadcast.
 
 ```bash
+# the token never needs to be on the command line:
+incoda fleet token | ssh hermes incoda fleet add ryzen9 100.105.249.52 --token -
+# a literal token works and warns that it is in the shell history
 incoda fleet add hermes 100.117.227.41 --token <hermes' token>
 incoda fleet rm hermes
 ```
 
 A manual entry wins the address when its name or host:port matches a
 discovered peer, and dedupes to one row. Two instances on one host with
-different ports stay two rows.
+different ports stay two rows. One address is one peer: `fleet add` refuses a
+second name for a host:port that is already configured (exit `120`, naming the
+peer that holds it), and it refuses the names `local` and this machine's own
+name, because `incoda peers local` is this machine's view. To rotate a token,
+re-add the peer under its existing name; the entry is replaced, not doubled.
+
+A token for a host that is neither loopback nor a Tailscale address draws a
+warning: it crosses the network in plaintext HTTP on every request.
 
 **Control is opt-in twice.** The target must have `remote control` on, and
 the controller must hold the target's token. Tailnet membership alone never
@@ -194,9 +204,12 @@ job output are where to read that refusal.
 **Exit codes and files.** `<state>/fleet/config.json` holds the settings,
 `<state>/fleet/token` the credential (0600), `server.json` the live
 listener, `server.log` the detached server's log. A refused control exits
-`133`; an unreachable peer exits `134`. `fleet start` and `fleet stop` are
+`133`, and so does a peer that answered with an error (a broken status
+endpoint, a malformed result); an unreachable peer exits `134`. `fleet start` and `fleet stop` are
 for scripts; ordinary commands start the server themselves when fleet is
-enabled.
+enabled. `fleet stop` says when nothing of this instance was listening rather
+than claiming a stop. Replacing `<state>/fleet/token` revokes the old token at
+once, with no restart; emptying the file refuses every token.
 
 The watch screen switches instances with `p`: the local overview keeps its
 `LOCAL` badge, a peer screen carries a `REMOTE` badge, the peer name and its

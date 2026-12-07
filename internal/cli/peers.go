@@ -141,7 +141,7 @@ func renderPeers(w io.Writer, p colorize.Palette, dir string, cfg fleet.Config, 
 	}
 	fmt.Fprintf(w, "%s  %s\n", p.Bold("incoda peers"), p.Dim("· local instance on "+fleet.PeerName()))
 	if d.Tailscale != "" {
-		fmt.Fprintf(w, "%s\n", p.Dim("tailscale discovery unavailable: "+d.Tailscale))
+		fmt.Fprintf(w, "%s\n", p.Dim("tailscale discovery unavailable: "+textsafe.Escape(d.Tailscale)))
 	}
 	if len(d.Peers) == 0 {
 		fmt.Fprintf(w, "\n%s\n", p.Dim("no remote peers discovered; add one with: incoda fleet add NAME HOST[:PORT] [--token TOKEN]"))
@@ -170,11 +170,8 @@ func renderPeers(w io.Writer, p colorize.Palette, dir string, cfg fleet.Config, 
 		fmt.Fprintf(w, "%s %s %s %s %s %s %s\n",
 			kind, p.Bold(pad(safeName, 20)), p.Dim(pad(pr.RemoteLabel(), 17)),
 			pad(textsafe.Escape(pr.Address()), 24), pad(shortVersion(textsafe.Escape(pr.Version)), 8), control, state)
-		if pr.Err != "" && pr.Reachable {
-			fmt.Fprintf(w, "         %s\n", p.Dim(pr.Err))
-		}
-		if pr.Err != "" && !pr.Reachable {
-			fmt.Fprintf(w, "         %s\n", p.Dim(pr.Err))
+		if pr.Err != "" {
+			fmt.Fprintf(w, "         %s\n", p.Dim(textsafe.Escape(pr.Err)))
 		}
 	}
 	fmt.Fprintf(w, "\n%s\n", p.Dim("detail: incoda peers NAME · output: incoda peers NAME --job ID · control needs the peer's token"))
@@ -204,7 +201,7 @@ func peersDetail(ctx context.Context, dir string, cfg fleet.Config, name string,
 		return usagef("no peer named %q; run incoda peers to see what is discoverable", name)
 	}
 	if !pr.Reachable {
-		return exitWith(ExitPeerUnreachable, "REMOTE %s at %s is unreachable: %s", pr.Name, pr.Address(), pr.Err)
+		return exitWith(ExitPeerUnreachable, "REMOTE %s at %s is unreachable: %s", textsafe.Escape(pr.Name), textsafe.Escape(pr.Address()), textsafe.Escape(pr.Err))
 	}
 	cl := fleet.NewClient(pr.Candidate)
 	defer cl.Close()
@@ -241,7 +238,7 @@ func peersOutput(ctx context.Context, dir string, cfg fleet.Config, name, job st
 		return usagef("no peer named %q", name)
 	}
 	if !pr.Reachable {
-		return exitWith(ExitPeerUnreachable, "REMOTE %s is unreachable: %s", pr.Name, pr.Err)
+		return exitWith(ExitPeerUnreachable, "REMOTE %s is unreachable: %s", textsafe.Escape(pr.Name), textsafe.Escape(pr.Err))
 	}
 	cl := fleet.NewClient(pr.Candidate)
 	defer cl.Close()
@@ -258,7 +255,7 @@ func readLocalJobOutput(dir, job string) ([]byte, error) {
 	if err != nil {
 		return nil, exitWith(ExitState, "cannot read job output: %v", err)
 	}
-	return b, nil
+	return []byte(textsafe.Escape(string(b))), nil
 }
 
 func fleetError(err error, peer string) error {
@@ -274,8 +271,12 @@ func fleetError(err error, peer string) error {
 		case ae.Status == 400:
 			return exitWith(ExitUsage, "REMOTE %s rejected the request: %s", peer, ae.Message)
 		}
+		// Any other HTTP status is still an answer: the peer is up and said
+		// no (or could not serve the request). 134 is reserved for a peer
+		// that did not answer at all.
+		return exitWith(ExitFleetRefused, "REMOTE %s answered with an error: %s", textsafe.Escape(peer), ae.Message)
 	}
-	return exitWith(ExitPeerUnreachable, "REMOTE %s: %v", peer, err)
+	return exitWith(ExitPeerUnreachable, "REMOTE %s: %v", textsafe.Escape(peer), err)
 }
 
 func versionOrDash(v string) string {

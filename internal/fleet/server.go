@@ -279,8 +279,25 @@ func (s *Server) authorize(w http.ResponseWriter, r *http.Request, control bool)
 	return false
 }
 
+// tokenOK checks the bearer token against this instance's current token.
+//
+// The token file is read on every check, for the same reason the config is:
+// replacing <state>/fleet/token must revoke the old token at once. A server
+// that had read it once at startup kept accepting a leaked token until it
+// was restarted. The token given in the options is the fallback for a server
+// built directly against no state directory.
 func (s *Server) tokenOK(r *http.Request) bool {
-	if s.opt.Token == "" {
+	want := strings.TrimSpace(s.opt.Token)
+	if s.opt.StateDir != "" {
+		// The file is the authority once a state directory is in play. An
+		// emptied or unreadable one refuses every bearer rather than quietly
+		// reinstating the token the server happened to start with.
+		want = ""
+		if cur, ok, err := ReadToken(s.opt.StateDir); err == nil && ok {
+			want = cur
+		}
+	}
+	if want == "" {
 		return false
 	}
 	h := r.Header.Get("Authorization")
@@ -289,7 +306,7 @@ func (s *Server) tokenOK(r *http.Request) bool {
 		return false
 	}
 	tok := strings.TrimSpace(strings.TrimPrefix(h, prefix))
-	return constantTimeEqual(tok, s.opt.Token)
+	return constantTimeEqual(tok, want)
 }
 
 // Serve binds the configured addresses, publishes server.json, and runs until

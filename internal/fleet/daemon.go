@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
@@ -66,22 +67,42 @@ func EnsureServer(ctx context.Context, stateDir, version string) (ServerState, e
 	if st, ok := liveState(ctx, stateDir, cfg, version); ok {
 		return st, nil
 	}
-	// A stale server with a different version or config is stopped before
-	// the replacement starts listening on the same port. A server owned by
-	// another state directory is never stopped: it is not ours, and the
-	// caller gets a port error instead.
-	if st, err := ReadServerState(stateDir); err == nil {
-		if addr := probeAddr(cfg, st); addr != "" {
-			if h, herr := healthWithin(ctx, addr, 500*time.Millisecond); herr == nil {
-				if h.Instance != instanceID(stateDir) {
-					return ServerState{}, fmt.Errorf("fleet: %s is held by another incoda instance; choose a different port with: incoda fleet port N", addr)
-				}
-				_ = shutdownWithin(ctx, addr, time.Second)
-				waitUnhealthy(ctx, addr, 3*time.Second)
-			}
-		}
-		RemoveServerState(stateDir)
+	// Before anything is spawned, find out what already answers where this
+	// server would listen. server.json is only a hint: a fresh state
+	// directory has none, and a stale one can name a port that another
+	// instance has taken since.
+	//
+	//   this instance's own stale server (other version or config): stopped,
+	//     so the replacement can take the port;
+	//   another state directory's server: never touched, and refused now,
+	//     instead of after a spawn that cannot bind.
+	portAddr := ""
+	if p := cfg.EffectivePort(); p > 0 {
+		portAddr = net.JoinHostPort("127.0.0.1", strconv.Itoa(p))
 	}
+	probed := map[string]bool{}
+	for _, addr := range []string{func() string {
+		if st, serr := ReadServerState(stateDir); serr == nil {
+			return probeAddr(cfg, st)
+		}
+		return ""
+	}(), portAddr} {
+		if addr == "" || probed[addr] {
+			continue
+		}
+		probed[addr] = true
+		h, herr := healthWithin(ctx, addr, 500*time.Millisecond)
+		if herr != nil {
+			continue // nothing here
+		}
+		if h.Instance != instanceID(stateDir) {
+			RemoveServerState(stateDir)
+			return ServerState{}, fmt.Errorf("fleet: %s is held by another incoda instance; choose a different port with: incoda fleet port N", addr)
+		}
+		_ = shutdownWithin(ctx, addr, time.Second)
+		waitUnhealthy(ctx, addr, 3*time.Second)
+	}
+	RemoveServerState(stateDir)
 	logf, err := os.OpenFile(LogPath(stateDir), os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
 	if err != nil {
 		return ServerState{}, err
@@ -123,34 +144,52 @@ func EnsureServer(ctx context.Context, stateDir, version string) (ServerState, e
 	return ServerState{}, fmt.Errorf("fleet: server did not answer within 8s; see %s%s", LogPath(stateDir), logTail(LogPath(stateDir)))
 }
 
-// StopServer asks the local server to stop, then waits for it to release the
-// port. It never kills a pid: a stale pid file may name an unrelated process.
-func StopServer(ctx context.Context, stateDir string) error {
-	st, err := ReadServerState(stateDir)
-	if err != nil {
-		return nil
-	}
-	cfg, _ := LoadConfig(stateDir)
-	addr := probeAddr(cfg, st)
-	if addr == "" {
-		return nil
-	}
-	h, herr := healthWithin(ctx, addr, 500*time.Millisecond)
-	if herr != nil {
-		// Nothing answers: the server is already gone.
-		return nil
-	}
-	if h.Instance != instanceID(stateDir) {
-		return fmt.Errorf("fleet: %s is held by another incoda instance; not stopping it", addr)
-	}
-	if err := shutdownWithin(ctx, addr, time.Second); err != nil {
-		var ae *APIError
-		if !errors.As(err, &ae) {
-			return err
+// StopServer asks this instance's server to stop and waits for it to release
+// the port. It never kills a pid: a stale pid file may name an unrelated
+// process, and a server that belongs to another state directory is reported,
+// not touched. stopped says whether a server of this instance was actually
+// shut down, so the caller can tell "stopped" from "nothing was listening".
+//
+// server.json is a hint, not the truth. When it is missing or stale, the
+// configured port is probed directly: a detached server whose state file was
+// deleted keeps serving, and a `stop` that reported success while it did
+// would leave a listener up.
+func StopServer(ctx context.Context, stateDir string) (stopped bool, err error) {
+	cfg, _ := ReadConfig(stateDir)
+	seen := map[string]bool{}
+	try := func(addr string) {
+		if err != nil || addr == "" || seen[addr] {
+			return
 		}
+		seen[addr] = true
+		h, herr := healthWithin(ctx, addr, 500*time.Millisecond)
+		if herr != nil {
+			return // nothing answers here
+		}
+		if h.Instance != instanceID(stateDir) {
+			err = fmt.Errorf("fleet: %s is held by another incoda instance; not stopping it", addr)
+			return
+		}
+		if serr := shutdownWithin(ctx, addr, time.Second); serr != nil {
+			var ae *APIError
+			if !errors.As(serr, &ae) {
+				err = serr
+				return
+			}
+		}
+		waitUnhealthy(ctx, addr, 3*time.Second)
+		stopped = true
 	}
-	waitUnhealthy(ctx, addr, 3*time.Second)
-	return nil
+	if st, serr := ReadServerState(stateDir); serr == nil {
+		try(probeAddr(cfg, st))
+	}
+	// The port this config names, reached on loopback, catches a server whose
+	// state file is gone and one that was published under a wildcard bind.
+	if p := cfg.EffectivePort(); p > 0 {
+		try(net.JoinHostPort("127.0.0.1", strconv.Itoa(p)))
+	}
+	RemoveServerState(stateDir)
+	return stopped, err
 }
 
 // LocalHealth reports whether this instance currently serves and what it

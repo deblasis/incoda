@@ -12,6 +12,7 @@ import (
 	"github.com/deblasis/incoda/internal/lane"
 	"github.com/deblasis/incoda/internal/report"
 	"github.com/deblasis/incoda/internal/sysinfo"
+	"github.com/deblasis/incoda/internal/textsafe"
 )
 
 func (m Model) View() tea.View {
@@ -145,7 +146,7 @@ func (m Model) renderGauge(w int) string {
 	if m.rep == nil {
 		if m.loadErr != nil {
 			if m.remote() {
-				return st.toastErr.Render("REMOTE " + m.source().Name + " is unreachable: " + m.loadErr.Error())
+				return st.toastErr.Render("REMOTE " + m.source().Name + " is unreachable: " + textsafe.Escape(m.loadErr.Error()))
 			}
 			return st.toastErr.Render("cannot read the state directory: " + m.loadErr.Error())
 		}
@@ -762,7 +763,7 @@ func (m Model) renderBottom(w int) string {
 			lines = append(lines, st.toastOK.Render(trunc(m.toast.text, w)))
 		}
 	} else if m.loadErr != nil && m.rep != nil {
-		lines = append(lines, st.toastErr.Render(trunc("refresh failed: "+m.loadErr.Error(), w)))
+		lines = append(lines, st.toastErr.Render(trunc("refresh failed: "+textsafe.Escape(m.loadErr.Error()), w)))
 	}
 	lines = append(lines, st.help.Render(lipgloss.Wrap(help, w, "")))
 	return strings.Join(lines, "\n")

@@ -73,6 +73,24 @@ type Probe struct {
 	Err           string
 }
 
+// PrivateTransportHost reports whether requests to host stay on a path that
+// is already confidential: loopback, or a Tailscale address (the 100.64/10
+// CGNAT range or the fd7a:115c:a1e0::/48 ULA range). Anything else gets a
+// plaintext warning when a token is configured for it.
+func PrivateTransportHost(host string) bool {
+	ip := net.ParseIP(strings.Trim(host, "[]"))
+	if ip == nil {
+		return false
+	}
+	if ip.IsLoopback() {
+		return true
+	}
+	if v4 := ip.To4(); v4 != nil {
+		return v4[0] == 100 && v4[1]&0xc0 == 64 // 100.64.0.0/10
+	}
+	return ip.To16() != nil && ip[0] == 0xfd && ip[1] == 0x7a && ip[2] == 0x11 && ip[3] == 0x5c && ip[4] == 0xa1 && ip[5] == 0xe0 // fd7a:115c:a1e0::/48
+}
+
 // HostName is this machine's name as peers will show it.
 func HostName() string {
 	h, err := os.Hostname()
