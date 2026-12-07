@@ -44,6 +44,11 @@ func cmdRun(args []string, _, stderr io.Writer) error {
 	// One --wait budget, measured from the start of the command, covers
 	// the machine.lock and migration waits and every lane (spec 2.4).
 	start := time.Now()
+	// A fleet-dispatched run is told where to leave proof that it acquired
+	// its lanes. The peer uses that to tell a run the lane refused (exit 120
+	// before any acquisition) from a job that ran and itself exited 120;
+	// the exit code alone cannot.
+	fleetAcquiredFile := strings.TrimSpace(os.Getenv("INCODA_FLEET_ACQUIRED"))
 	fs := newFlagSet("run", stderr)
 	queue := fs.String("queue", "", "queue key, or a comma-separated list to hold several at once (defaults to $INCODA_QUEUE)")
 	slots := fs.Int("slots", 0, "concurrent holders permitted on this queue; 0 takes the queue's configured slots, else 1; on a queue whose config sets a count, a disagreeing value is refused")
@@ -694,6 +699,9 @@ func cmdRun(args []string, _, stderr io.Writer) error {
 				rc = ExitState
 				return machineExit(err)
 			}
+		}
+		if why == "" && fleetAcquiredFile != "" {
+			_ = os.WriteFile(fleetAcquiredFile, nil, 0o600)
 		}
 		if why == "" && gate.MaxCPU > 0 {
 			// The load gate: one wait after every lane is held, before the

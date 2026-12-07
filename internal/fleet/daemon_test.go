@@ -328,3 +328,36 @@ func TestEnsureServerUsesTheLauncherAndNeverTheTestBinary(t *testing.T) {
 		t.Fatalf("an exited child must end the wait at once, took %v", time.Since(start))
 	}
 }
+
+// An explicit start must not be held off by a remembered failure: the user
+// asking for the listener is the signal that the cause may be gone.
+func TestEnsureServerRetriesAfterClearStartFailure(t *testing.T) {
+	dir := t.TempDir()
+	cfg := Config{Schema: Schema, Enabled: true, Port: 47932}
+	if err := SaveConfig(dir, cfg); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := EnsureToken(dir); err != nil {
+		t.Fatal(err)
+	}
+	// noteStartFailure returns the error it recorded by design.
+	if got := noteStartFailure(dir, cfg, errors.New("old failure")); got == nil {
+		t.Fatal("noteStartFailure must return the error it recorded")
+	}
+	if err := recentStartFailure(dir, cfg); err == nil {
+		t.Fatal("the remembered failure must block a background command")
+	}
+	// What `fleet enable` and `fleet start` now do before EnsureServer.
+	ClearStartFailure(dir)
+	calls := fakeLauncher(t, true)
+	_, err := EnsureServer(context.Background(), dir, "test")
+	if *calls != 1 {
+		t.Fatalf("an explicit start must attempt the launch, got %d calls", *calls)
+	}
+	if err == nil || strings.Contains(err.Error(), "not retried") {
+		t.Fatalf("it must attempt and report the real cause, got %v", err)
+	}
+	if !strings.Contains(err.Error(), "exited at startup") {
+		t.Fatalf("the error must be the new attempt's: %v", err)
+	}
+}

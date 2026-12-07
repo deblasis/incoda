@@ -187,34 +187,51 @@ that answer as incoda are peers.
 run --pty=false` with a detached process, so the job survives the server.
 The peer's server starts the job with a clean `INCODA_*` environment, so a
 server autostarted inside a held lane cannot make the remote job look nested,
-and no tripwire manifest is trusted unless the remote command opts in
-locally.
+and no tripwire manifest is trusted. The peer builds the job's command line
+itself, so a flag with no field in the request would be dropped on the way:
+`run --on` refuses `--pty`, `--quiet`, `--poll` and `--trust-tripwires` with
+exit `120` rather than run a job that is not the one you described.
 The controller records `{peer, job, pid, queue}` under
 `<state>/fleet/dispatched.json`; `status` and `queues` then append a REMOTE
 section, and `status --json` gains a `fleet` object. Output is captured in
 `<state>/fleet/jobs/<job>.log` on the peer and read with `incoda peers
-PEER --job JOB`.
+PEER --job JOB`. The capture is printed as the job wrote it, the same as
+`incoda attach`: read output from jobs you trust, because escape sequences in
+it reach your terminal. The metadata around it is escaped.
 
 The peer's own run rules still apply. A remote run is accepted when the peer
 accepts the request; an unlinked lane, a required `--reason`, a closed key or
-a `--slots` disagreement refuses inside the peer's run and lands in the job's
-capture, not in the controller's exit status. `incoda peers PEER` and the
-job output are where to read that refusal.
+a `--slots` disagreement refuses inside the peer's run, after the controller
+has already been told the job started. The controller's `status` shows that
+job as `refused` (the peer's run exited `120` without taking a lane), a job
+that ran and exited non-zero as `failed`, and only exit `0` as `finished`.
+`incoda peers PEER --job JOB` prints the peer's reason.
 
 **Exit codes and files.** `<state>/fleet/config.json` holds the settings,
 `<state>/fleet/token` the credential (0600), `server.json` the live
 listener, `server.log` the detached server's log. A refused control exits
 `133`, and so does a peer that answered with an error (a broken status
-endpoint, a malformed result); an unreachable peer exits `134`. `fleet start` and `fleet stop` are
+endpoint, a malformed result); an unreachable peer exits `134`. `fleet enable` exits `134` when no
+listener could start, for example because another program holds the port; the
+opt-in still stands and the next command retries once the port is free.
+`fleet start` and `fleet stop` are
 for scripts; ordinary commands start the server themselves when fleet is
 enabled. `fleet stop` says when nothing of this instance was listening rather
 than claiming a stop. Replacing `<state>/fleet/token` revokes the old token at
 once, with no restart; emptying the file refuses every token.
 
+The first command that starts the listener says so on stderr, naming its
+addresses and `incoda fleet stop`. The listener then stays up, on the
+Tailscale interface too, until `fleet stop` or `fleet disable`; a read-only
+`status` is enough to have started it.
+
 The watch screen switches instances with `p`: the local overview keeps its
 `LOCAL` badge, a peer screen carries a `REMOTE` badge, the peer name and its
 address, and its kill and pty doors are closed with a visible reason.
-`incoda watch --peer hermes` starts on that peer.
+`incoda watch --peer hermes` starts on that peer. It is a screen source: with
+`--once`, `--plain` or a piped output `watch` refuses `--peer` with exit
+`120` and points at `incoda peers NAME`, and an unknown name is refused
+rather than silently showing this machine.
 
 ## PATH tripwires
 

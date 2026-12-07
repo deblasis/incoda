@@ -255,15 +255,21 @@ func readLocalJobOutput(dir, job string) ([]byte, error) {
 	if err != nil {
 		return nil, exitWith(ExitState, "cannot read job output: %v", err)
 	}
-	return []byte(textsafe.Escape(string(b))), nil
+	// A job capture is the job's own bytes, printed as it wrote them, the
+	// same as attach and the remote path. Escaping here mangled tabs and
+	// doubled backslashes; the metadata around it is what gets escaped.
+	return b, nil
 }
 
 func fleetError(err error, peer string) error {
+	// Every branch below prints the name; escaping once here is what keeps
+	// one of them from being the one that forgot.
+	peer = textsafe.Escape(peer)
 	var ae *fleet.APIError
 	if errors.As(err, &ae) {
 		switch {
 		case ae.IsUnauthorized():
-			return exitWith(ExitFleetRefused, "REMOTE %s needs this peer's token on this machine: incoda fleet add %s <host[:port]> --token - (%s)", textsafe.Escape(peer), textsafe.Escape(peer), ae.Message)
+			return exitWith(ExitFleetRefused, "REMOTE %s needs this peer's token on this machine: incoda fleet add %s <host[:port]> --token - (%s)", peer, peer, ae.Message)
 		case ae.IsForbidden() && !ae.IsRemoteDisabled():
 			return exitWith(ExitFleetRefused, "REMOTE %s refused: %s", peer, ae.Message)
 		case ae.IsRemoteDisabled():
@@ -274,9 +280,9 @@ func fleetError(err error, peer string) error {
 		// Any other HTTP status is still an answer: the peer is up and said
 		// no (or could not serve the request). 134 is reserved for a peer
 		// that did not answer at all.
-		return exitWith(ExitFleetRefused, "REMOTE %s answered with an error: %s", textsafe.Escape(peer), ae.Message)
+		return exitWith(ExitFleetRefused, "REMOTE %s answered with an error: %s", peer, ae.Message)
 	}
-	return exitWith(ExitPeerUnreachable, "REMOTE %s: %v", textsafe.Escape(peer), err)
+	return exitWith(ExitPeerUnreachable, "REMOTE %s: %v", peer, err)
 }
 
 func versionOrDash(v string) string {

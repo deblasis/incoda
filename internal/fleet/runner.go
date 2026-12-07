@@ -43,9 +43,11 @@ func (r *ExecRunner) Run(req RunRequest) (RunResult, error) {
 	if err != nil {
 		return RunResult{}, err
 	}
+	jobDir := JobsDir(r.StateDir)
+	acquiredPath := filepath.Join(jobDir, job+".acquired")
 	cmd := exec.Command(r.Exe, argv...)
 	cmd.Dir = req.Dir
-	cmd.Env = append(scrubEnv(r.env()), "INCODA_DIR="+r.StateDir)
+	cmd.Env = append(scrubEnv(r.env()), "INCODA_DIR="+r.StateDir, "INCODA_FLEET_ACQUIRED="+acquiredPath)
 	cmd.Stdout = dir
 	cmd.Stderr = dir
 	// A remote job gets no stdin: the caller is not at the peer's terminal.
@@ -56,8 +58,10 @@ func (r *ExecRunner) Run(req RunRequest) (RunResult, error) {
 	}
 	// The wrapper's exit is recorded when it ends, so a remote job that the
 	// peer refused (closed key, unlinked lane, required reason) is told apart
-	// later from one that ran. Without it both read as "gone from the queue".
-	jobDir := JobsDir(r.StateDir)
+	// later from one that ran. The exit code alone cannot say it: `incoda
+	// run` passes the job's own code through, and a job may exit 120 too.
+	// The marker the run writes once it holds its lanes is what separates
+	// "the lane refused this" from "the job ran and returned 120".
 	go func() {
 		werr := cmd.Wait()
 		code := 0
@@ -67,7 +71,14 @@ func (r *ExecRunner) Run(req RunRequest) (RunResult, error) {
 		} else if werr != nil {
 			code = -1
 		}
-		end, _ := json.Marshal(map[string]any{"job": job, "pid": cmd.Process.Pid, "exit": code, "ended": time.Now().UTC().Format(time.RFC3339)})
+		_, aerr := os.Stat(acquiredPath)
+		acquired := aerr == nil
+		_ = os.Remove(acquiredPath)
+		end, _ := json.Marshal(JobEnd{
+			Job: job, PID: cmd.Process.Pid, Exit: code, Acquired: acquired,
+			Refused: code == 120 && !acquired,
+			Ended:   time.Now().UTC().Format(time.RFC3339),
+		})
 		_ = atomicfile.Write(filepath.Join(jobDir, job+".exit.json"), append(end, '\n'), 0o600)
 	}()
 

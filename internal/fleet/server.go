@@ -217,10 +217,15 @@ func (s *Server) handleOutput(w http.ResponseWriter, r *http.Request) {
 
 // JobEnd is how a fleet-dispatched job ended, as the peer recorded it.
 type JobEnd struct {
-	Job   string `json:"job"`
-	PID   int    `json:"pid"`
-	Exit  int    `json:"exit"`
-	Ended string `json:"ended"`
+	Job  string `json:"job"`
+	PID  int    `json:"pid"`
+	Exit int    `json:"exit"`
+	// Acquired says the run took its lanes; Refused says it exited 120
+	// without ever acquiring, which is the lane refusing the job rather
+	// than the job failing. A job's own exit 120 is not a refusal.
+	Acquired bool   `json:"acquired,omitempty"`
+	Refused  bool   `json:"refused,omitempty"`
+	Ended    string `json:"ended"`
 }
 
 // handleJob reports how a dispatched job ended. A job that has not ended yet,

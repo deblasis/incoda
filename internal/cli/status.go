@@ -93,6 +93,12 @@ func fillProgramStatus(rep *Report) {
 }
 
 func fillEntryProgramStatus(e *lane.Entry, laneDir string) {
+	// A remote report has no local lane directory. An empty one must not
+	// become a relative path under the controller's working directory.
+	if laneDir == "" {
+		e.ProgramStatus = nil
+		return
+	}
 	if !e.Ticket.PTY || e.PayloadError != "" {
 		e.ProgramStatus = nil
 		return
@@ -256,6 +262,11 @@ func (f *statusFollowers) sweep(rep *Report) {
 // appended bytes; a one-shot render reads the whole log, so a record
 // survives however much output was written after it.
 func programStatus(laneDir string, e lane.Entry, follow *statusFollowers) (osc7501.Record, bool) {
+	// See fillEntryProgramStatus: no local lane directory means no local job
+	// file, and joining "" would read a relative jobs/ path on this machine.
+	if laneDir == "" {
+		return osc7501.Record{}, false
+	}
 	if !e.Ticket.PTY || e.PayloadError != "" {
 		return osc7501.Record{}, false
 	}

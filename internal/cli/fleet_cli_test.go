@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"testing"
@@ -490,14 +491,19 @@ func TestRefusedRemoteRunIsNotFinished(t *testing.T) {
 	})
 	mux.HandleFunc("GET /v1/job", func(w http.ResponseWriter, r *http.Request) {
 		job := r.URL.Query().Get("job")
-		exit := 0
+		end := fleet.JobEnd{Job: job, PID: 1, Ended: "now"}
 		switch job {
 		case "aaaaaaaaaaaaaaaaaaaaaaaa":
-			exit = 120 // refused
+			// The lane refused it: 120 with no acquisition.
+			end.Exit, end.Refused = 120, true
 		case "bbbbbbbbbbbbbbbbbbbbbbbb":
-			exit = 3 // ran, then failed
+			// It ran, acquired, and failed.
+			end.Exit, end.Acquired = 3, true
+		case "dddddddddddddddddddddddd":
+			// It ran, acquired, and the JOB itself exited 120. Not a refusal.
+			end.Exit, end.Acquired = 120, true
 		}
-		_ = json.NewEncoder(w).Encode(fleet.JobEnd{Job: job, PID: 1, Exit: exit, Ended: "now"})
+		_ = json.NewEncoder(w).Encode(end)
 	})
 	fp.srv.Close()
 	fp.srv = httptest.NewServer(mux)
@@ -511,6 +517,7 @@ func TestRefusedRemoteRunIsNotFinished(t *testing.T) {
 		{"aaaaaaaaaaaaaaaaaaaaaaaa", "closedq", 11},
 		{"bbbbbbbbbbbbbbbbbbbbbbbb", "builds", 12},
 		{"cccccccccccccccccccccccc", "builds", 13},
+		{"dddddddddddddddddddddddd", "builds", 14},
 	} {
 		if err := fleet.RecordDispatched(dir, fleet.Dispatched{Peer: "lab", Job: j.job, Queue: j.queue, PID: j.pid, Command: []string{"sleep"}}); err != nil {
 			t.Fatal(err)
@@ -541,11 +548,35 @@ func TestRefusedRemoteRunIsNotFinished(t *testing.T) {
 	if states["cccccccccccccccccccccccc"] != "finished" {
 		t.Fatalf("a job that exited 0 is finished: %+v", states)
 	}
+	if states["dddddddddddddddddddddddd"] != "failed" {
+		t.Fatalf("a job that ran and itself exited 120 is failed, not refused: %+v", states)
+	}
 	out.Reset()
 	if code := Main([]string{"status", "--all", "--no-color"}, &out, &errb); code != 0 {
 		t.Fatalf("status text: %d", code)
 	}
 	if !strings.Contains(out.String(), "refused") || !strings.Contains(out.String(), "closedq") {
 		t.Fatalf("the human view must say refused:\n%s", out.String())
+	}
+}
+
+// A local job capture is printed as the job wrote it, like the remote path.
+// Escaping it mangles tabs and doubles backslashes in ordinary build output.
+func TestLocalJobCaptureIsRaw(t *testing.T) {
+	dir := setupFleet(t)
+	raw := "plain\tline\npath C:\\wt\\x\ncolored \x1b[31mred\x1b[0m\n"
+	job := "0123456789abcdef01234567"
+	if err := os.MkdirAll(fleet.JobsDir(dir), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(fleet.JobsDir(dir), job+".log"), []byte(raw), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var out, errb bytes.Buffer
+	if code := Main([]string{"peers", "local", "--job", job}, &out, &errb); code != 0 {
+		t.Fatalf("peers local --job: %d %s", code, errb.String())
+	}
+	if out.String() != raw {
+		t.Fatalf("the capture must be byte-for-byte what the job wrote:\nwant %q\ngot  %q", raw, out.String())
 	}
 }

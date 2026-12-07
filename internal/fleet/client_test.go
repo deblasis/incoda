@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
 	"github.com/deblasis/incoda/internal/report"
@@ -90,5 +91,34 @@ func TestValidJobID(t *testing.T) {
 		if ValidJobID(bad) {
 			t.Errorf("%q must be invalid", bad)
 		}
+	}
+}
+
+// Each field the client validates fails on its own, so a regression in one
+// validator cannot hide behind another.
+func TestClientRejectsEachInvalidRunField(t *testing.T) {
+	cases := []struct {
+		name string
+		res  RunResult
+	}{
+		{"job id not hex", RunResult{Job: "not-a-job", PID: 1, Queue: "builds"}},
+		{"job id traversal", RunResult{Job: "../" + strings.Repeat("a", 20), PID: 1, Queue: "builds"}},
+		{"pid zero", RunResult{Job: "0123456789abcdef", PID: 0, Queue: "builds"}},
+		{"pid negative", RunResult{Job: "0123456789abcdef", PID: -3, Queue: "builds"}},
+		{"queue not a key", RunResult{Job: "0123456789abcdef", PID: 1, Queue: "bad key"}},
+		{"queue traversal", RunResult{Job: "0123456789abcdef", PID: 1, Queue: "../x"}},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				_ = json.NewEncoder(w).Encode(c.res)
+			}))
+			defer srv.Close()
+			cl := NewClientURL(srv.URL, "")
+			defer cl.Close()
+			if _, err := cl.Run(context.Background(), RunRequest{Queues: []string{"builds"}, Dir: t.TempDir(), Command: []string{"true"}}); err == nil {
+				t.Fatalf("a result with %s must be refused", c.name)
+			}
+		})
 	}
 }

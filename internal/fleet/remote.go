@@ -121,9 +121,9 @@ func RemoteJobs(ctx context.Context, stateDir string, cfg Config, localName stri
 			case jerr != nil:
 				state = "unknown"
 				job.Error = jerr.Error()
-			case ended && end.Exit == 120:
+			case ended && end.Refused:
 				state = "refused"
-				job.Error = "the peer's run refused the job (exit 120); read why with: incoda peers " + d.Peer + " --job " + d.Job
+				job.Error = "the peer's run refused the job before it took a lane; read why with: incoda peers " + d.Peer + " --job " + d.Job
 			case ended && end.Exit != 0:
 				state = "failed"
 				job.Error = fmt.Sprintf("exit %d", end.Exit)

@@ -94,7 +94,9 @@ func killRemote(peer, queue string, pid int, reason string, wait time.Duration, 
 	if err != nil {
 		return err
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
+	// The peer gives a kill MaxRemoteKillWait+5s, so the controller must not cut
+	// the request before a wait the peer accepted could finish.
+	ctx, cancel := context.WithTimeout(context.Background(), fleet.MaxRemoteKillWait+15*time.Second)
 	defer cancel()
 	pr, _ := fleet.Resolve(ctx, cfg, fleet.PeerName(), peer, fleet.DiscoverDeps{})
 	name := textsafe.Escape(pr.Name)

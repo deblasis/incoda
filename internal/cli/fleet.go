@@ -66,6 +66,9 @@ func cmdFleet(args []string, stdout, stderr io.Writer) error {
 		}
 		fmt.Fprintf(stdout, "fleet: %s\n", onOff(cfg.Enabled, "enabled", "disabled"))
 		if cfg.Enabled {
+			// An explicit enable is a retry, not a background command: do
+			// not let a remembered start failure hold it off.
+			fleet.ClearStartFailure(dir)
 			st, err := fleet.EnsureServer(ctx, dir, incodaVersion())
 			if err != nil {
 				// The opt-in above stands: the next command retries once the
@@ -147,6 +150,7 @@ func cmdFleet(args []string, stdout, stderr io.Writer) error {
 		fmt.Fprintln(stderr, "copy this to the peer that should control this instance: incoda fleet add <name> <host> --token <token>")
 		return nil
 	case "start":
+		fleet.ClearStartFailure(dir)
 		st, err := fleet.EnsureServer(ctx, dir, incodaVersion())
 		if errors.Is(err, fleet.ErrDisabled) {
 			return usagef("fleet is disabled; run: incoda fleet enable")

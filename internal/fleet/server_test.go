@@ -127,6 +127,10 @@ func TestAuthMatrix(t *testing.T) {
 		{"token read", http.MethodGet, "/v1/status", "100.64.0.12:9", "secret", false, 200},
 		{"token control", http.MethodPost, "/v1/run", "100.64.0.9:9", "secret", false, 200},
 		{"wrong token", http.MethodGet, "/v1/status", "100.64.0.13:9", "nope", false, 401},
+		// The job-end route carries the same read gate as status. A valid id
+		// with no record is a 404, not an auth answer.
+		{"tailnet job read", http.MethodGet, "/v1/job?job=0123456789abcdef", "100.64.0.14:9", "", true, 404},
+		{"job read needs auth", http.MethodGet, "/v1/job?job=0123456789abcdef", "100.64.0.15:9", "", false, 401},
 	}
 	runBody := RunRequest{Queues: []string{"builds"}, Dir: t.TempDir(), Command: []string{"true"}}
 	for _, c := range cases {
