@@ -54,7 +54,22 @@ func (r *ExecRunner) Run(req RunRequest) (RunResult, error) {
 	if err := cmd.Start(); err != nil {
 		return RunResult{}, fmt.Errorf("starting the peer's run: %w", err)
 	}
-	go func() { _ = cmd.Wait() }()
+	// The wrapper's exit is recorded when it ends, so a remote job that the
+	// peer refused (closed key, unlinked lane, required reason) is told apart
+	// later from one that ran. Without it both read as "gone from the queue".
+	jobDir := JobsDir(r.StateDir)
+	go func() {
+		werr := cmd.Wait()
+		code := 0
+		var ee *exec.ExitError
+		if errors.As(werr, &ee) {
+			code = ee.ExitCode()
+		} else if werr != nil {
+			code = -1
+		}
+		end, _ := json.Marshal(map[string]any{"job": job, "pid": cmd.Process.Pid, "exit": code, "ended": time.Now().UTC().Format(time.RFC3339)})
+		_ = atomicfile.Write(filepath.Join(jobDir, job+".exit.json"), append(end, '\n'), 0o600)
+	}()
 
 	res := RunResult{
 		Peer:    PeerName(),
@@ -72,7 +87,7 @@ func (r *ExecRunner) Run(req RunRequest) (RunResult, error) {
 		"owner":   req.Owner,
 		"started": res.Started,
 	}, "", "  ")
-	_ = atomicfile.Write(filepath.Join(JobsDir(r.StateDir), job+".json"), append(idx, '\n'), 0o600)
+	_ = atomicfile.Write(filepath.Join(jobDir, job+".json"), append(idx, '\n'), 0o600)
 	return res, nil
 }
 
@@ -153,7 +168,10 @@ func (r *ExecRunner) Kill(req KillRequest) (KillResult, error) {
 	if req.Force {
 		argv = append(argv, "--force")
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
+	// The peer gives the kill a little more than the longest --wait it will
+	// accept, so a wait that is allowed to run out still gets its own named
+	// answer (125) back to the controller instead of being cut off here.
+	ctx, cancel := context.WithTimeout(context.Background(), MaxRemoteKillWait+5*time.Second)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, r.Exe, argv...)
 	cmd.Dir = r.StateDir
@@ -173,3 +191,9 @@ func (r *ExecRunner) Kill(req KillRequest) (KillResult, error) {
 	}
 	return res, err
 }
+
+// MaxRemoteKillWait is the longest --wait a remote kill accepts. The peer
+// runs the kill under MaxRemoteKillWait+5s; a longer wait could never finish
+// inside that and would come back as a timeout that reads as "the peer did
+// not answer". The controller refuses it up front with the reason.
+const MaxRemoteKillWait = 60 * time.Second

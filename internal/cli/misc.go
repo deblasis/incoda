@@ -46,6 +46,12 @@ func cmdWatch(args []string, stdout, stderr io.Writer) error {
 	if *interval <= 0 {
 		return usagef("--interval must be positive")
 	}
+	// --peer is a screen source. In plain or --once mode there is no peer
+	// source to switch to, and the flag used to be read and then ignored, so
+	// `watch --peer X --once` printed this machine and exited 0.
+	if strings.TrimSpace(*peer) != "" && (*once || *plain || *all || !colorize.IsTerminal(stdout)) {
+		return usagef("--peer needs the interactive screen; to read a peer without one: incoda peers %s", strings.TrimSpace(*peer))
+	}
 	if !*once && !*plain && !*all && colorize.IsTerminal(stdout) {
 		ensureFleetServer(stderr)
 		dir, _, err := readState()
@@ -67,6 +73,20 @@ func cmdWatch(args []string, stdout, stderr io.Writer) error {
 		opts := tui.Options{Dir: dir, Version: v, Key: key, Interval: *interval, Events: max(*events, 8), NoColor: *noColor, StartPeer: *peer}
 		if cfg, err := fleet.LoadConfig(dir); err == nil {
 			opts.Sources = watchSources(cfg, v, max(*events, 8))
+		}
+		if strings.TrimSpace(*peer) != "" {
+			found := false
+			for _, src := range opts.Sources {
+				if strings.EqualFold(src.Name, strings.TrimSpace(*peer)) {
+					found = true
+					break
+				}
+			}
+			// New leaves the source at local when no source matches, which is
+			// right for a missing flag and wrong for a name that was given.
+			if !found {
+				return usagef("no reachable peer named %q; run incoda peers to see what is discoverable", strings.TrimSpace(*peer))
+			}
 		}
 		if err := tui.Run(opts); err != nil {
 			return exitWith(ExitState, "watch: %v", err)

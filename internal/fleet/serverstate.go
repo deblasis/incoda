@@ -16,6 +16,10 @@ type ServerState struct {
 	Fingerprint string   `json:"fingerprint"`
 	Addrs       []string `json:"addrs"`
 	Started     string   `json:"started"`
+	// StartedByThisCall says EnsureServer spawned this server rather than
+	// reusing one that was already up, so a caller can say so once. It is a
+	// return value, not part of the published file.
+	StartedByThisCall bool `json:"-"`
 }
 
 // ReadServerState reads the published state. Missing is an error satisfying

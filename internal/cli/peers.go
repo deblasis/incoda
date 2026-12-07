@@ -263,7 +263,7 @@ func fleetError(err error, peer string) error {
 	if errors.As(err, &ae) {
 		switch {
 		case ae.IsUnauthorized():
-			return exitWith(ExitFleetRefused, "REMOTE %s needs this peer's token on this machine: incoda fleet add %s <host> --token <token> (%s)", peer, peer, ae.Message)
+			return exitWith(ExitFleetRefused, "REMOTE %s needs this peer's token on this machine: incoda fleet add %s <host[:port]> --token - (%s)", textsafe.Escape(peer), textsafe.Escape(peer), ae.Message)
 		case ae.IsForbidden() && !ae.IsRemoteDisabled():
 			return exitWith(ExitFleetRefused, "REMOTE %s refused: %s", peer, ae.Message)
 		case ae.IsRemoteDisabled():

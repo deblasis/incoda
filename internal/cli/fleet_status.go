@@ -45,7 +45,7 @@ func renderRemoteJobs(w io.Writer, p colorize.Palette, v fleet.RemoteView) {
 			state = p.Green(j.State)
 		case "waiting":
 			state = p.Yellow(j.State)
-		case "unreachable":
+		case "unreachable", "refused", "failed":
 			state = p.Red(j.State)
 			if j.Error != "" {
 				state += " " + p.Dim(textsafe.Escape(j.Error))

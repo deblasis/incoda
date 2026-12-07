@@ -92,6 +92,7 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("GET /v1/health", s.handleHealth)
 	s.mux.HandleFunc("GET /v1/status", s.read(s.handleStatus))
 	s.mux.HandleFunc("GET /v1/output", s.read(s.handleOutput))
+	s.mux.HandleFunc("GET /v1/job", s.read(s.handleJob))
 	s.mux.HandleFunc("POST /v1/run", s.control(s.handleRun))
 	s.mux.HandleFunc("POST /v1/kill", s.control(s.handleKill))
 	s.mux.HandleFunc("POST /v1/shutdown", s.handleShutdown)
@@ -212,6 +213,40 @@ func (s *Server) handleOutput(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("X-Incoda-Truncated", "head")
 	}
 	_, _ = io.Copy(w, io.LimitReader(f, maxBody))
+}
+
+// JobEnd is how a fleet-dispatched job ended, as the peer recorded it.
+type JobEnd struct {
+	Job   string `json:"job"`
+	PID   int    `json:"pid"`
+	Exit  int    `json:"exit"`
+	Ended string `json:"ended"`
+}
+
+// handleJob reports how a dispatched job ended. A job that has not ended yet,
+// or that this peer never dispatched, is a 404: the caller then reads the
+// queue, where a running job still is.
+func (s *Server) handleJob(w http.ResponseWriter, r *http.Request) {
+	job := r.URL.Query().Get("job")
+	if !ValidJobID(job) {
+		writeErr(w, http.StatusBadRequest, "bad_request", "invalid job id")
+		return
+	}
+	b, err := os.ReadFile(filepath.Join(JobsDir(s.opt.StateDir), job+".exit.json"))
+	if errors.Is(err, os.ErrNotExist) {
+		writeErr(w, http.StatusNotFound, "no_such_job", "that job has not ended, or was not dispatched here")
+		return
+	}
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, "job_failed", err.Error())
+		return
+	}
+	var end JobEnd
+	if json.Unmarshal(b, &end) != nil || end.Job != job {
+		writeErr(w, http.StatusNotFound, "no_such_job", "that job has no usable end record")
+		return
+	}
+	writeJSON(w, end)
 }
 
 func (s *Server) handleShutdown(w http.ResponseWriter, r *http.Request) {

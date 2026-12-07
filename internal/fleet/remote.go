@@ -2,6 +2,7 @@ package fleet
 
 import (
 	"context"
+	"fmt"
 	"strings"
 	"time"
 
@@ -39,6 +40,12 @@ func RemoteJobs(ctx context.Context, stateDir string, cfg Config, localName stri
 	}
 	statuses := map[string]*report.Report{}
 	errs := map[string]string{}
+	clients := map[string]*Client{}
+	defer func() {
+		for _, c := range clients {
+			c.Close()
+		}
+	}()
 	seen := map[string]bool{}
 	for _, d := range list {
 		key := strings.ToLower(d.Peer)
@@ -60,10 +67,10 @@ func RemoteJobs(ctx context.Context, stateDir string, cfg Config, localName stri
 			}
 			continue
 		}
-		pctx, cancel := context.WithTimeout(ctx, 3*time.Second)
 		cl := NewClient(pr[0].Candidate)
+		clients[key] = cl
+		pctx, cancel := context.WithTimeout(ctx, 3*time.Second)
 		rep, err := cl.Status(pctx)
-		cl.Close()
 		cancel()
 		if err != nil {
 			errs[key] = err.Error()
@@ -88,21 +95,38 @@ func RemoteJobs(ctx context.Context, stateDir string, cfg Config, localName stri
 			out.Jobs = append(out.Jobs, job)
 			continue
 		}
-		state := "finished"
+		// Still in a queue: that is the truth, whatever an end record says.
+		state := ""
 		for _, q := range rep.Queues {
 			for _, e := range q.Holders {
 				if e.Ticket.PID == d.PID {
-					state = "running"
-					job.Queue = q.Key
-					job.Command = e.Ticket.Command
+					state, job.Queue, job.Command = "running", q.Key, e.Ticket.Command
 				}
 			}
 			for _, e := range q.Waiting {
 				if e.Ticket.PID == d.PID {
-					state = "waiting"
-					job.Queue = q.Key
-					job.Command = e.Ticket.Command
+					state, job.Queue, job.Command = "waiting", q.Key, e.Ticket.Command
 				}
+			}
+		}
+		if state == "" {
+			// Gone from the queues. How it ended decides the word: a job the
+			// peer's own run refused never ran, and must not read as one that
+			// finished.
+			state = "finished"
+			jctx, jcancel := context.WithTimeout(ctx, 2*time.Second)
+			end, ended, jerr := clients[key].Job(jctx, d.Job)
+			jcancel()
+			switch {
+			case jerr != nil:
+				state = "unknown"
+				job.Error = jerr.Error()
+			case ended && end.Exit == 120:
+				state = "refused"
+				job.Error = "the peer's run refused the job (exit 120); read why with: incoda peers " + d.Peer + " --job " + d.Job
+			case ended && end.Exit != 0:
+				state = "failed"
+				job.Error = fmt.Sprintf("exit %d", end.Exit)
 			}
 		}
 		job.State = state

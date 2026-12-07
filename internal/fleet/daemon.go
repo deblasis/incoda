@@ -2,6 +2,7 @@ package fleet
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net"
@@ -12,6 +13,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/deblasis/incoda/internal/atomicfile"
 	"github.com/deblasis/incoda/internal/lockfile"
 )
 
@@ -34,7 +36,16 @@ func EnsureServer(ctx context.Context, stateDir, version string) (ServerState, e
 		return ServerState{}, err
 	}
 	if st, ok := liveState(ctx, stateDir, cfg, version); ok {
+		clearStartFailure(stateDir)
 		return st, nil
+	}
+	// A spawn that could not bind is not retried on every command. Without
+	// this, a port another program holds made each status, queues, peers and
+	// run wait out the startup timeout, and appended to the log every time.
+	// The marker is short-lived and tied to the config it failed under, so
+	// fixing the port (`fleet port N`) or waiting it out both recover.
+	if err := recentStartFailure(stateDir, cfg); err != nil {
+		return ServerState{}, err
 	}
 	if err := os.MkdirAll(Dir(stateDir), 0o700); err != nil {
 		return ServerState{}, err
@@ -112,6 +123,53 @@ func EnsureServer(ctx context.Context, stateDir, version string) (ServerState, e
 	if err != nil {
 		return ServerState{}, err
 	}
+	pid, wait, err := launchServer(exe, stateDir, logf)
+	if err != nil {
+		return ServerState{}, fmt.Errorf("fleet: starting the server: %w", err)
+	}
+
+	waitUntil := time.Now().Add(8 * time.Second)
+	exited := make(chan error, 1)
+	go func() { exited <- wait() }()
+	for time.Now().Before(waitUntil) {
+		// The child is gone: nothing more will answer for it. A spawn that
+		// could not bind ends here in well under a second instead of after
+		// the whole wait, and the log says why.
+		select {
+		case werr := <-exited:
+			return ServerState{}, noteStartFailure(stateDir, cfg, fmt.Errorf("fleet: server exited at startup (%v); see %s%s", exitText(werr), LogPath(stateDir), logTail(LogPath(stateDir))))
+		default:
+		}
+		if st, serr := ReadServerState(stateDir); serr == nil && st.PID == pid {
+			if readyState(ctx, stateDir, cfg, st, pid) {
+				clearStartFailure(stateDir)
+				st.StartedByThisCall = true
+				return st, nil
+			}
+		}
+		select {
+		case werr := <-exited:
+			return ServerState{}, noteStartFailure(stateDir, cfg, fmt.Errorf("fleet: server exited at startup (%v); see %s%s", exitText(werr), LogPath(stateDir), logTail(LogPath(stateDir))))
+		case <-ctx.Done():
+			return ServerState{}, ctx.Err()
+		case <-time.After(50 * time.Millisecond):
+		}
+	}
+	return ServerState{}, noteStartFailure(stateDir, cfg, fmt.Errorf("fleet: server did not answer within 8s; see %s%s", LogPath(stateDir), logTail(LogPath(stateDir))))
+}
+
+// launcher starts the detached server and returns its pid with a function
+// that waits for it to exit. Production is launchDetached; a test replaces
+// it, because under `go test` os.Executable() is the test binary, and
+// starting that with `fleet-serve` would run the tests again from inside a
+// test: every run one more process, each the child of the last.
+var launcher = launchDetached
+
+func launchServer(exe, stateDir string, logf *os.File) (int, func() error, error) {
+	return launcher(exe, stateDir, logf)
+}
+
+func launchDetached(exe, stateDir string, logf *os.File) (int, func() error, error) {
 	cmd := exec.Command(exe, "fleet-serve")
 	cmd.Env = append(os.Environ(), "INCODA_DIR="+stateDir)
 	cmd.Stdout = logf
@@ -119,29 +177,44 @@ func EnsureServer(ctx context.Context, stateDir, version string) (ServerState, e
 	cmd.Stdin = nil
 	detachDaemon(cmd)
 	if err := cmd.Start(); err != nil {
-		return ServerState{}, fmt.Errorf("fleet: starting the server: %w", err)
+		return 0, nil, err
 	}
-	pid := cmd.Process.Pid
-	go func() { _ = cmd.Wait() }()
+	return cmd.Process.Pid, cmd.Wait, nil
+}
 
-	waitUntil := time.Now().Add(8 * time.Second)
-	for time.Now().Before(waitUntil) {
-		st, err := ReadServerState(stateDir)
-		if err == nil && st.PID == pid {
-			addr := probeAddr(cfg, st)
-			if addr != "" {
-				if h, err := healthWithin(ctx, addr, 400*time.Millisecond); err == nil && h.Fleet {
-					return st, nil
-				}
-			}
-		}
-		select {
-		case <-ctx.Done():
-			return ServerState{}, ctx.Err()
-		case <-time.After(50 * time.Millisecond):
-		}
+// exitText names how a child ended, for the startup error.
+func exitText(err error) string {
+	if err == nil {
+		return "exit 0"
 	}
-	return ServerState{}, fmt.Errorf("fleet: server did not answer within 8s; see %s%s", LogPath(stateDir), logTail(LogPath(stateDir)))
+	var ee *exec.ExitError
+	if errors.As(err, &ee) {
+		return fmt.Sprintf("exit %d", ee.ExitCode())
+	}
+	return err.Error()
+}
+
+// readyState says whether the server this process spawned is the one
+// answering. Three things must agree: server.json names the spawned pid, the
+// published address answers as a fleet server, and that answer carries this
+// state directory's instance id.
+//
+// All three are needed. The pid alone does not say who answered: a spawn that
+// could not bind leaves no state, and the port is then probed at its default,
+// where another instance may be serving. A healthy answer alone is not this
+// server either. Checking the instance id is what keeps a second state
+// directory on a taken port from reporting the first instance's listener as
+// its own.
+func readyState(ctx context.Context, stateDir string, cfg Config, st ServerState, spawnedPID int) bool {
+	if st.PID != spawnedPID {
+		return false
+	}
+	addr := probeAddr(cfg, st)
+	if addr == "" {
+		return false
+	}
+	h, err := healthWithin(ctx, addr, 400*time.Millisecond)
+	return err == nil && h.Fleet && h.Instance == instanceID(stateDir)
 }
 
 // StopServer asks this instance's server to stop and waits for it to release
@@ -189,6 +262,7 @@ func StopServer(ctx context.Context, stateDir string) (stopped bool, err error) 
 		try(net.JoinHostPort("127.0.0.1", strconv.Itoa(p)))
 	}
 	RemoveServerState(stateDir)
+	clearStartFailure(stateDir)
 	return stopped, err
 }
 
@@ -287,3 +361,51 @@ func logTail(path string) string {
 	}
 	return "\n" + strings.Join(lines, "\n")
 }
+
+// startFailureTTL is how long a failed spawn is remembered. Long enough that
+// a run of read-only commands does not each pay for the same dead port, short
+// enough that the next thing the user tries after freeing it works.
+const startFailureTTL = 2 * time.Minute
+
+type startFailure struct {
+	Fingerprint string    `json:"fingerprint"`
+	At          time.Time `json:"at"`
+	Reason      string    `json:"reason"`
+}
+
+func startFailurePath(stateDir string) string {
+	return filepath.Join(Dir(stateDir), "start-failed.json")
+}
+
+// noteStartFailure records why a spawn failed and returns the error.
+func noteStartFailure(stateDir string, cfg Config, err error) error {
+	b, merr := json.Marshal(startFailure{Fingerprint: cfg.Fingerprint(), At: time.Now(), Reason: err.Error()})
+	if merr != nil {
+		return err
+	}
+	_ = os.MkdirAll(Dir(stateDir), 0o700)
+	_ = atomicfile.Write(startFailurePath(stateDir), b, 0o600)
+	return err
+}
+
+// recentStartFailure returns the remembered error when the last spawn failed
+// under this exact config and recently. A live server always wins: it is
+// probed first, so a listener that came up some other way is used.
+func recentStartFailure(stateDir string, cfg Config) error {
+	b, err := os.ReadFile(startFailurePath(stateDir))
+	if err != nil {
+		return nil
+	}
+	var f startFailure
+	if json.Unmarshal(b, &f) != nil || f.Fingerprint != cfg.Fingerprint() {
+		clearStartFailure(stateDir)
+		return nil
+	}
+	if time.Since(f.At) > startFailureTTL {
+		clearStartFailure(stateDir)
+		return nil
+	}
+	return fmt.Errorf("%s (not retried since a recent failure; fix the port with: incoda fleet port N)", f.Reason)
+}
+
+func clearStartFailure(stateDir string) { _ = os.Remove(startFailurePath(stateDir)) }

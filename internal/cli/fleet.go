@@ -68,8 +68,11 @@ func cmdFleet(args []string, stdout, stderr io.Writer) error {
 		if cfg.Enabled {
 			st, err := fleet.EnsureServer(ctx, dir, incodaVersion())
 			if err != nil {
+				// The opt-in above stands: the next command retries once the
+				// port is free. But this command's whole purpose was to start
+				// the listener, so it must not exit 0 when none did.
 				fmt.Fprintf(stderr, "fleet: server did not start: %v\n", err)
-				return nil
+				return &exitCode{code: ExitPeerUnreachable}
 			}
 			fmt.Fprintf(stdout, "fleet: listening on %s\n", strings.Join(st.Addrs, ", "))
 		} else {
@@ -195,6 +198,7 @@ func fleetStatus(ctx context.Context, dir string, cfg fleet.Config, stdout io.Wr
 			state = "running"
 		}
 		fmt.Fprintf(stdout, "server: %s, pid %d, incoda %s, %s\n", state, st.PID, st.Version, strings.Join(st.Addrs, ", "))
+		fmt.Fprintln(stdout, "  it stays up until: incoda fleet stop")
 		if up && health.Name != "" {
 			fmt.Fprintf(stdout, "answers as: %s (remote control %s)\n", health.Name, onOff(health.RemoteControl, "on", "off"))
 		}
@@ -353,6 +357,11 @@ func fleetContext() (context.Context, context.CancelFunc) {
 	return signal.NotifyContext(context.Background(), interruptSignals()...)
 }
 
+// fleetEnsure is the seam the autostart goes through. Production calls
+// fleet.EnsureServer; a test substitutes it, because the real one spawns the
+// running binary as a detached server and a unit test must never do that.
+var fleetEnsure = fleet.EnsureServer
+
 // ensureFleetServer makes this instance visible while it is doing ordinary
 // work, when fleet is enabled. It is best-effort: a daemon that cannot start
 // must not fail a build, so the reason goes to stderr and the command runs.
@@ -365,10 +374,25 @@ func ensureFleetServer(stderr io.Writer) {
 	if err != nil || !cfg.Enabled {
 		return
 	}
+	ensureFleetServerDir(dir, stderr)
+}
+
+// ensureFleetServerDir is ensureFleetServer for a state directory already
+// resolved and known to have fleet enabled.
+func ensureFleetServerDir(dir string, stderr io.Writer) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	if _, err := fleet.EnsureServer(ctx, dir, incodaVersion()); err != nil {
+	st, err := fleetEnsure(ctx, dir, incodaVersion())
+	if err != nil {
 		fmt.Fprintf(stderr, "incoda: fleet: %v\n", err)
+		return
+	}
+	// Read-only commands start the listener as a side effect, and it then
+	// serves, on the tailnet interface too, until `fleet stop`. Saying so
+	// once, the first time, is the difference between a background detail and
+	// an interface nobody knows is open.
+	if st.StartedByThisCall {
+		fmt.Fprintf(stderr, "incoda: fleet listener started on %s; incoda fleet stop closes it\n", strings.Join(st.Addrs, ", "))
 	}
 }
 

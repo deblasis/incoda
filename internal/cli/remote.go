@@ -52,7 +52,8 @@ func dispatchRemote(ctx context.Context, params remoteRunParams, stderr io.Write
 		return exitWith(ExitPeerUnreachable, "REMOTE %s at %s is unreachable: %s", name, textsafe.Escape(pr.Address()), textsafe.Escape(pr.Err))
 	}
 	if pr.Token == "" {
-		return exitWith(ExitFleetRefused, "REMOTE %s has no token on this machine; add one first: incoda fleet add %s <host> --token <token>", name, name)
+		hint := fmt.Sprintf("incoda fleet add %s %s --token -", name, textsafe.Escape(pr.Address()))
+		return exitWith(ExitFleetRefused, "REMOTE %s has no token on this machine; add one first: %s", name, hint)
 	}
 	if !pr.RemoteControl {
 		return exitWith(ExitFleetRefused, "REMOTE %s has remote control disabled (on that machine: incoda fleet remote on)", name)
@@ -104,7 +105,11 @@ func killRemote(peer, queue string, pid int, reason string, wait time.Duration, 
 		return exitWith(ExitPeerUnreachable, "REMOTE %s at %s is unreachable: %s", name, textsafe.Escape(pr.Address()), textsafe.Escape(pr.Err))
 	}
 	if pr.Token == "" {
-		return exitWith(ExitFleetRefused, "REMOTE %s has no token on this machine; add one first: incoda fleet add %s <host> --token <token>", name, name)
+		hint := fmt.Sprintf("incoda fleet add %s %s --token -", name, textsafe.Escape(pr.Address()))
+		return exitWith(ExitFleetRefused, "REMOTE %s has no token on this machine; add one first: %s", name, hint)
+	}
+	if wait > fleet.MaxRemoteKillWait {
+		return usagef("--wait %s is longer than a remote kill can honour (at most %s); run the kill on %s itself", wait, fleet.MaxRemoteKillWait, name)
 	}
 	cl := fleet.NewClient(pr.Candidate)
 	defer cl.Close()

@@ -142,14 +142,18 @@ func cmdRun(args []string, _, stderr io.Writer) error {
 		if ownerName == "" {
 			ownerName = "fleet@" + fleet.HostName()
 		}
-		pTYGiven := false
+		// A flag with no field in the request would be dropped on the way to the
+		// peer, and the job that ran would not be the one the caller described.
+		// Each is refused by name, as --pty was.
+		var uncarriable []string
 		fs.Visit(func(f *flag.Flag) {
-			if f.Name == "pty" {
-				pTYGiven = true
+			switch f.Name {
+			case "pty", "quiet", "poll", "trust-tripwires":
+				uncarriable = append(uncarriable, "--"+f.Name)
 			}
 		})
-		if pTYGiven {
-			return usagef("remote jobs run on pipes: --pty is a local-only flag")
+		if len(uncarriable) > 0 {
+			return usagef("run --on cannot carry %s: the peer builds its own command line; drop the flag or run the job locally", strings.Join(uncarriable, ", "))
 		}
 		params := remoteRunParams{
 			Peer: *on, Dir: *remoteDir, Keys: keys,

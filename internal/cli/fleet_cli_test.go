@@ -472,3 +472,80 @@ func TestPrivateTransportHost(t *testing.T) {
 		}
 	}
 }
+
+// A remote run the peer refused (closed key, unlinked lane, required reason)
+// must not read as a job that finished. The peer records the wrapper's exit;
+// the controller shows it as refused, with how to read why.
+func TestRefusedRemoteRunIsNotFinished(t *testing.T) {
+	fp := newFakePeer(t)
+	// The job is gone from the queues and the peer says it ended with 120:
+	// incoda's own usage refusal, before it ever took a lane.
+	fp.report = report.Report{Schema: 1, Host: "lab", Version: "test", Queues: []report.Queue{}}
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /v1/health", func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(fleet.Health{Schema: 1, Name: "lab", Version: "test", RemoteControl: true, Fleet: true})
+	})
+	mux.HandleFunc("GET /v1/status", func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(fp.report)
+	})
+	mux.HandleFunc("GET /v1/job", func(w http.ResponseWriter, r *http.Request) {
+		job := r.URL.Query().Get("job")
+		exit := 0
+		switch job {
+		case "aaaaaaaaaaaaaaaaaaaaaaaa":
+			exit = 120 // refused
+		case "bbbbbbbbbbbbbbbbbbbbbbbb":
+			exit = 3 // ran, then failed
+		}
+		_ = json.NewEncoder(w).Encode(fleet.JobEnd{Job: job, PID: 1, Exit: exit, Ended: "now"})
+	})
+	fp.srv.Close()
+	fp.srv = httptest.NewServer(mux)
+	_, ps, _ := net.SplitHostPort(fp.srv.Listener.Addr().String())
+	fp.port, _ = strconv.Atoi(ps)
+	dir := setupFleet(t, fleet.Peer{Name: "lab", Host: "127.0.0.1", Port: fp.port})
+	for _, j := range []struct {
+		job, queue string
+		pid        int
+	}{
+		{"aaaaaaaaaaaaaaaaaaaaaaaa", "closedq", 11},
+		{"bbbbbbbbbbbbbbbbbbbbbbbb", "builds", 12},
+		{"cccccccccccccccccccccccc", "builds", 13},
+	} {
+		if err := fleet.RecordDispatched(dir, fleet.Dispatched{Peer: "lab", Job: j.job, Queue: j.queue, PID: j.pid, Command: []string{"sleep"}}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var out, errb bytes.Buffer
+	if code := Main([]string{"status", "--all", "--json"}, &out, &errb); code != 0 {
+		t.Fatalf("status: %d %s", code, errb.String())
+	}
+	var got struct {
+		Fleet *struct {
+			Jobs []fleet.RemoteJob `json:"jobs"`
+		} `json:"fleet"`
+	}
+	if err := json.Unmarshal(out.Bytes(), &got); err != nil {
+		t.Fatal(err)
+	}
+	states := map[string]string{}
+	for _, j := range got.Fleet.Jobs {
+		states[j.Job] = j.State
+	}
+	if states["aaaaaaaaaaaaaaaaaaaaaaaa"] != "refused" {
+		t.Fatalf("a job the peer refused must be refused, not finished: %+v", states)
+	}
+	if states["bbbbbbbbbbbbbbbbbbbbbbbb"] != "failed" {
+		t.Fatalf("a job that ran and failed must be failed: %+v", states)
+	}
+	if states["cccccccccccccccccccccccc"] != "finished" {
+		t.Fatalf("a job that exited 0 is finished: %+v", states)
+	}
+	out.Reset()
+	if code := Main([]string{"status", "--all", "--no-color"}, &out, &errb); code != 0 {
+		t.Fatalf("status text: %d", code)
+	}
+	if !strings.Contains(out.String(), "refused") || !strings.Contains(out.String(), "closedq") {
+		t.Fatalf("the human view must say refused:\n%s", out.String())
+	}
+}

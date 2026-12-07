@@ -299,6 +299,21 @@ func (c *Client) outputText(ctx context.Context, job string, dst *bytes.Buffer) 
 	return nil
 }
 
+// Job fetches how a dispatched job ended. A 404 means it has not ended (or
+// was not dispatched by that peer); the caller keeps the queue's word for it.
+func (c *Client) Job(ctx context.Context, job string) (JobEnd, bool, error) {
+	if !ValidJobID(job) {
+		return JobEnd{}, false, fmt.Errorf("invalid job id %q", job)
+	}
+	var end JobEnd
+	err := c.do(ctx, http.MethodGet, "/v1/job?job="+url.QueryEscape(job), nil, &end)
+	var ae *APIError
+	if errors.As(err, &ae) && ae.Status == http.StatusNotFound {
+		return JobEnd{}, false, nil
+	}
+	return end, err == nil, err
+}
+
 // Shutdown asks a peer's server to stop. It is accepted from loopback only.
 func (c *Client) Shutdown(ctx context.Context) error {
 	return c.do(ctx, http.MethodPost, "/v1/shutdown", struct{}{}, nil)
