@@ -2,12 +2,40 @@ package fleet
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"os"
 
 	"github.com/deblasis/incoda/internal/report"
 )
+
+// TailnetAddresses returns the tailnet addresses this server should listen on,
+// or why it must not start.
+//
+// Three cases, and the difference between the first two is the one that
+// matters. Tailscale not installed is normal: fleet never requires it, and the
+// server binds loopback only and starts. Tailscale installed but not answering
+// is a fault: a server that came up on loopback here would be running and
+// invisible to the fleet, and `fleet status` would report it running, which is
+// what a peer sees when this node silently drops out of the fleet. So that case
+// refuses, with tailscale's own error and the way out.
+//
+// An explicit bind names the addresses, so it never consults tailscale.
+func TailnetAddresses(ctx context.Context, cfg Config, tailnet func(context.Context) (Tailnet, error)) ([]string, error) {
+	if len(cfg.Bind) > 0 {
+		return nil, nil
+	}
+	t, err := tailnet(ctx)
+	if errors.Is(err, ErrTailscaleAbsent) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("tailscale is installed but did not answer, so there is no tailnet address to bind (%v); "+
+			"start tailscale, or name the addresses with: incoda fleet bind", err)
+	}
+	return t.Self, nil
+}
 
 // Serve runs this instance's fleet endpoint in the foreground. The CLI calls
 // it from the hidden `fleet-serve` command that EnsureServer spawns; a person
@@ -33,11 +61,9 @@ func Serve(ctx context.Context, stateDir, version string, stderr io.Writer) erro
 	if err != nil {
 		return err
 	}
-	var self []string
-	if t, err := TailnetStatus(ctx); err == nil {
-		self = t.Self
-	} else {
-		fmt.Fprintf(stderr, "fleet: tailscale discovery unavailable: %v\n", err)
+	self, err := TailnetAddresses(ctx, cfg, TailnetStatus)
+	if err != nil {
+		return err
 	}
 	s := NewServer(ServerOptions{
 		StateDir:   stateDir,
