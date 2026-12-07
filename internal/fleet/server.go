@@ -370,6 +370,26 @@ func (s *Server) Serve(ctx context.Context) error {
 	if len(listeners) == 0 {
 		return errors.New("fleet: no listener could be bound")
 	}
+	// A server that came up on loopback alone, when it was meant to be
+	// reachable on the tailnet, would report itself running while no peer
+	// could reach it. With no explicit bind and tailnet addresses named,
+	// binding none of them is a startup failure. A partial bind is only a
+	// warning: the node is reachable on the addresses that bound. An explicit
+	// bind keeps its meaning: the user named the addresses, and a loopback
+	// listener still serves local commands.
+	if len(s.opt.Config.Bind) == 0 && len(s.opt.TailnetIPs) > 0 {
+		tailnet := 0
+		for _, addr := range addrs {
+			if !isLoopback(addr) {
+				tailnet++
+			}
+		}
+		if tailnet > 0 && len(listeners) == 1 {
+			_ = listeners[0].Close()
+			return fmt.Errorf("fleet: none of the tailnet addresses could be bound (%s); the node would be unreachable from the fleet; "+
+				"start tailscale, or name the addresses with: incoda fleet bind", strings.Join(s.opt.TailnetIPs, ", "))
+		}
+	}
 	if err := WriteServerState(s.opt.StateDir, ServerState{
 		PID:         os.Getpid(),
 		Version:     s.opt.Version,

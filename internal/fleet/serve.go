@@ -27,12 +27,19 @@ func TailnetAddresses(ctx context.Context, cfg Config, tailnet func(context.Cont
 		return nil, nil
 	}
 	t, err := tailnet(ctx)
-	if errors.Is(err, ErrTailscaleAbsent) {
-		return nil, nil
-	}
-	if err != nil {
+	if err != nil && !errors.Is(err, ErrTailscaleAbsent) {
 		return nil, fmt.Errorf("tailscale is installed but did not answer, so there is no tailnet address to bind (%v); "+
 			"start tailscale, or name the addresses with: incoda fleet bind", err)
+	}
+	// Tailscale absent is normal: fleet never requires it, and the server
+	// binds loopback only. Tailscale present but naming no address is a
+	// fault: `tailscale status --json` exits 0 with an empty Self when the
+	// node is logged out or stopped, and a server that came up on loopback
+	// here would be running and invisible to the fleet. So the condition to
+	// refuse is "no address to bind", whichever way it is reached.
+	if len(t.Self) == 0 && !errors.Is(err, ErrTailscaleAbsent) {
+		return nil, errors.New("tailscale is installed but names no address for this machine (logged out, stopped, or not up yet), " +
+			"so there is no tailnet address to bind; start tailscale, or name the addresses with: incoda fleet bind")
 	}
 	return t.Self, nil
 }

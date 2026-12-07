@@ -3,8 +3,13 @@ package fleet
 import (
 	"context"
 	"errors"
+	"net"
+	"strconv"
 	"strings"
 	"testing"
+	"time"
+
+	"github.com/deblasis/incoda/internal/report"
 )
 
 // lookup returns a fixed answer in place of `tailscale status`.
@@ -47,6 +52,25 @@ func TestTailnetAddressesRefusesWhenTailscaleIsInstalledButFailing(t *testing.T)
 	}
 }
 
+// Tailscale installed and answering, but with no address of its own: logged
+// out, stopped, or not up yet. `tailscale status --json` exits 0 in that
+// state and prints an empty Self, so this is not the error case. The
+// condition to refuse is "no address to bind", whichever way it is reached.
+func TestTailnetAddressesRefusesWhenTailscaleNamesNoAddress(t *testing.T) {
+	self, err := TailnetAddresses(context.Background(), Config{Port: 5000}, lookup(nil, nil))
+	if err == nil {
+		t.Fatalf("a tailscale that names no address must be refused, got %v", self)
+	}
+	if len(self) != 0 {
+		t.Fatalf("a refusal returns no addresses, got %v", self)
+	}
+	for _, want := range []string{"tailscale", "fleet bind"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("the refusal must mention %q: %v", want, err)
+		}
+	}
+}
+
 // Tailscale healthy: its own addresses are the ones to bind.
 func TestTailnetAddressesWithTailscaleAreItsOwn(t *testing.T) {
 	self, err := TailnetAddresses(context.Background(), Config{Port: 5000}, lookup([]string{"100.1.1.1", "fd7a::1"}, nil))
@@ -78,5 +102,42 @@ func TestTailnetAddressesExplicitBindNeverConsultsTailscale(t *testing.T) {
 	}
 	if len(self) != 0 {
 		t.Fatalf("an explicit bind leaves the tailnet list empty, got %v", self)
+	}
+}
+
+// A tailnet address that was named but cannot be bound must not leave a
+// server that is up on loopback and invisible to the fleet. With no explicit
+// bind, binding none of the tailnet addresses is a startup failure: nothing is
+// published, and the error names the address.
+func TestServeRefusesWhenNoTailnetAddressBinds(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	port := ln.Addr().(*net.TCPAddr).Port
+	_ = ln.Close()
+	dir := t.TempDir()
+	// 192.0.2.1 is TEST-NET-1: never assigned to this machine, so the bind fails.
+	s := NewServer(ServerOptions{
+		StateDir: dir, Version: "t", Config: Config{Enabled: true, Port: port},
+		Token: "t", TailnetIPs: []string{"192.0.2.1"},
+		Report: func() (*report.Report, error) { return &report.Report{}, nil },
+		Logf:   func(string, ...any) {},
+	})
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	err = s.Serve(ctx)
+	if err == nil {
+		t.Fatal("a server that bound none of its tailnet addresses must not report running")
+	}
+	if !strings.Contains(err.Error(), "192.0.2.1") {
+		t.Fatalf("the refusal must name the address that could not be bound: %v", err)
+	}
+	if _, serr := ReadServerState(dir); serr == nil {
+		t.Fatal("server.json must not be published with only loopback bound")
+	}
+	if c, derr := net.DialTimeout("tcp", net.JoinHostPort("127.0.0.1", strconv.Itoa(port)), 300*time.Millisecond); derr == nil {
+		_ = c.Close()
+		t.Fatal("nothing may keep listening after the refusal")
 	}
 }
