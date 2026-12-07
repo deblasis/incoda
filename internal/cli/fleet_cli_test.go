@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -651,4 +652,116 @@ func TestProgramStatusEmptyLaneDirDoesNotReadRelativePath(t *testing.T) {
 	if entry.ProgramStatus != nil {
 		t.Fatal("fillEntryProgramStatus must skip an empty lane directory too")
 	}
+}
+
+// `fleet-serve --dir DIR` is how the Task Scheduler's batch file names the
+// state directory, since that start has none of the launcher's environment.
+// The argument must be what selects the directory, and the start must hand
+// off to a consoleless server exactly once. Under `go test` the program is
+// the test binary, so the hand-off itself is recorded rather than run: a
+// test binary started as a server would run the whole suite again.
+func TestFleetServeTakesItsStateDirFromTheArgument(t *testing.T) {
+	defaultDir := setupFleet(t)
+	dir := filepath.Join(t.TempDir(), "named-by-argument")
+	var gotDir string
+	calls := 0
+	consolelessStarter = func(d string, _ io.Writer) (int, bool) {
+		calls++
+		gotDir = d
+		return ExitOK, true
+	}
+	t.Cleanup(func() { consolelessStarter = startConsoleless })
+	var out, errb bytes.Buffer
+	code := Main([]string{"fleet-serve", "--dir", dir}, &out, &errb)
+	if code != ExitOK {
+		t.Fatalf("the start hands off and returns 0, got %d: %s%s", code, out.String(), errb.String())
+	}
+	if calls != 1 {
+		t.Fatalf("the start must hand off exactly once, got %d", calls)
+	}
+	if gotDir != dir {
+		t.Fatalf("the server must be started on the argument's directory, got %q (default is %q)", gotDir, defaultDir)
+	}
+}
+
+// When the consoleless server cannot be started, the scheduler's process
+// serves in place rather than leaving no server at all.
+func TestFleetServeServesInPlaceWhenTheHandOffFails(t *testing.T) {
+	dir := setupFleet(t)
+	consolelessStarter = func(string, io.Writer) (int, bool) { return 0, false }
+	t.Cleanup(func() { consolelessStarter = startConsoleless })
+	var out, errb bytes.Buffer
+	// A disabled fleet makes serving in place return at once, offline.
+	code := Main([]string{"fleet-serve", "--dir", dir}, &out, &errb)
+	if code != ExitUsage {
+		t.Fatalf("serving a disabled fleet in place is a usage error, got %d: %s%s", code, out.String(), errb.String())
+	}
+}
+
+// The command the scheduler start builds: this program, the plain
+// `fleet-serve` route (no --dir, so it cannot hand off again), the state
+// directory in its environment, output to the server log. The start is
+// recorded, not run.
+func TestFleetServeBuildsAConsolelessServer(t *testing.T) {
+	dir := setupFleet(t)
+	if err := os.MkdirAll(filepath.Join(dir, "fleet"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	var built *exec.Cmd
+	startDetachedServer = func(cmd *exec.Cmd) error {
+		built = cmd
+		return nil
+	}
+	t.Cleanup(func() { startDetachedServer = func(cmd *exec.Cmd) error { return cmd.Start() } })
+	var errb bytes.Buffer
+	if _, started := startConsoleless(dir, &errb); !started {
+		t.Fatalf("the consoleless server must start: %s", errb.String())
+	}
+	if built == nil {
+		t.Fatal("nothing was started")
+	}
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if built.Path != exe {
+		t.Fatalf("the server is this program, got %q", built.Path)
+	}
+	if len(built.Args) != 2 || built.Args[1] != "fleet-serve" {
+		t.Fatalf("the server takes the plain route, so it cannot hand off again, got %q", built.Args)
+	}
+	wantEnv := "INCODA_DIR=" + dir
+	if !contains(built.Env, wantEnv) {
+		t.Fatalf("the state directory must reach the server through its environment, want %q in %q", wantEnv, built.Env)
+	}
+	if built.Stdin != nil {
+		t.Fatal("the server must not inherit a console's standard input")
+	}
+	// The command carries the consoleless, own-process-group start.
+	if built.SysProcAttr == nil || built.SysProcAttr.CreationFlags&0x00000008 == 0 {
+		t.Fatalf("the server must be started detached from any console, got %+v", built.SysProcAttr)
+	}
+}
+
+// The usage branch: an argument without a value is refused by name, and
+// never starts a server.
+func TestFleetServeRefusesAnArgumentWithoutAValue(t *testing.T) {
+	setupFleet(t)
+	var out, errb bytes.Buffer
+	code := Main([]string{"fleet-serve", "--dir"}, &out, &errb)
+	if code != ExitUsage {
+		t.Fatalf("an argument without a value is a usage error, got %d: %s%s", code, out.String(), errb.String())
+	}
+	if !strings.Contains(errb.String(), "usage: incoda fleet-serve") {
+		t.Fatalf("the usage line must name the command: %q", errb.String())
+	}
+}
+
+func contains(xs []string, want string) bool {
+	for _, x := range xs {
+		if x == want {
+			return true
+		}
+	}
+	return false
 }

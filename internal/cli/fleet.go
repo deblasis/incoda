@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"os/exec"
 	"os/signal"
 	"strconv"
 	"strings"
@@ -339,7 +340,19 @@ func cmdFleetServe(args []string, stderr io.Writer) int {
 	// The Task Scheduler starts the server without the launcher's
 	// environment, so this is the one place INCODA_DIR cannot be relied on.
 	if len(args) == 2 && args[0] == "--dir" && strings.TrimSpace(args[1]) != "" {
-		return serveFleetIn(strings.TrimSpace(args[1]), stderr)
+		dir := strings.TrimSpace(args[1])
+		// The scheduler starts this through a batch file, so this process is
+		// attached to the batch's cmd.exe: it has a console window in the
+		// user's session, and closing that window kills the server. Start the
+		// real server the way a direct start does, with no console and its own
+		// process group, and exit at once so the batch finishes and the window
+		// goes away. The child takes the plain route below: the directory is in
+		// its environment, not on its command line, so it does not come back
+		// here. If the child cannot be started, this one serves as before.
+		if code, started := consolelessStarter(dir, stderr); started {
+			return code
+		}
+		return serveFleetIn(dir, stderr)
 	}
 	if len(args) != 0 {
 		fmt.Fprintln(stderr, "incoda: usage: incoda fleet-serve [--dir DIR]")
@@ -364,6 +377,52 @@ func serveFleetIn(dir string, stderr io.Writer) int {
 		return ExitState
 	}
 	return ExitOK
+}
+
+// consolelessStarter starts the fleet server without a console. It is a
+// variable so a test can see the command the scheduler start would run,
+// without starting the test binary as a server.
+var consolelessStarter = startConsoleless
+
+// startConsoleless starts this program again as the fleet server with no
+// console. It reports whether the child started; when it did not, the caller
+// serves in this process instead, so a scheduler start never ends with no
+// server at all.
+func startConsoleless(dir string, stderr io.Writer) (int, bool) {
+	exe, err := os.Executable()
+	if err != nil {
+		return 0, false
+	}
+	cmd := exec.Command(exe, "fleet-serve")
+	cmd.Env = append(os.Environ(), "INCODA_DIR="+dir)
+	// The child's output goes where the direct route puts it: the server
+	// log `fleet status` already points at. Without this, a scheduler start
+	// that fails leaves the log empty and the user with nothing to read.
+	logf, err := os.OpenFile(fleet.LogPath(dir), os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
+	if err != nil {
+		fmt.Fprintf(stderr, "incoda: fleet serve: could not open the server log: %v\n", err)
+		return 0, false
+	}
+	defer logf.Close()
+	cmd.Stdout, cmd.Stderr = logf, logf
+	cmd.Stdin = nil
+	fleet.DetachServer(cmd)
+	if err := startDetachedServer(cmd); err != nil {
+		fmt.Fprintf(stderr, "incoda: fleet serve: could not start without a console: %v\n", err)
+		return 0, false
+	}
+	return ExitOK, true
+}
+
+// startDetachedServer starts the consoleless server and releases it: it is
+// not waited for, because it outlives this process by design. It is a variable
+// so a test can inspect the command the scheduler start builds without
+// starting the test binary as a server.
+var startDetachedServer = func(cmd *exec.Cmd) error {
+	if err := cmd.Start(); err != nil {
+		return err
+	}
+	return cmd.Process.Release()
 }
 
 func incodaVersion() string {

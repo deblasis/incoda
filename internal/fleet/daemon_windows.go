@@ -188,6 +188,7 @@ func startViaScheduler(cmd *exec.Cmd) (cleanup func(), err error) {
 var schtasks = func(args ...string) ([]byte, error) {
 	return exec.Command("schtasks.exe", args...).CombinedOutput()
 }
+
 // cleanLaunchResidue removes the scheduler task and batch file that a
 // scheduler start of this server leaves behind. It is idempotent: a direct
 // start never created them, and a task that does not exist is not an error.
