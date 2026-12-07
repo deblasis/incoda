@@ -410,6 +410,10 @@ func recentStartFailure(stateDir string, cfg Config) error {
 
 func clearStartFailure(stateDir string) { _ = os.Remove(startFailurePath(stateDir)) }
 
+// StartFailurePath is where a failed spawn is remembered, for callers that
+// need to see or remove the marker without starting anything.
+func StartFailurePath(stateDir string) string { return startFailurePath(stateDir) }
+
 // ClearStartFailure forgets a remembered spawn failure. `fleet start` and
 // `fleet enable` call it: the user asking for the listener explicitly is the
 // signal that the cause may be gone, and the two-minute memory must not hold

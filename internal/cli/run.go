@@ -700,9 +700,6 @@ func cmdRun(args []string, _, stderr io.Writer) error {
 				return machineExit(err)
 			}
 		}
-		if why == "" && fleetAcquiredFile != "" {
-			_ = os.WriteFile(fleetAcquiredFile, nil, 0o600)
-		}
 		if why == "" && gate.MaxCPU > 0 {
 			// The load gate: one wait after every lane is held, before the
 			// child starts. The run holds its acquired slots throughout;
@@ -1023,6 +1020,13 @@ func cmdRun(args []string, _, stderr io.Writer) error {
 	own := make([]held.Entry, 0, len(toTake))
 	for _, pt := range toTake {
 		own = append(own, held.Entry{Key: pt.key, Ticket: pt.en.Name()})
+	}
+	// Every gate and every replan is behind us: the job is about to start.
+	// Writing the marker here, not on first acquisition, means a run that
+	// acquires and is later refused on a replan still reads as refused,
+	// because no job ever started.
+	if fleetAcquiredFile != "" {
+		_ = os.WriteFile(fleetAcquiredFile, nil, 0o600)
 	}
 	res, runErr := child.Run(argv, os.Stdin, os.Stdout, os.Stderr, stopGate.Done(), child.Options{
 		Env:      childEnv(held.Format(held.Merge(inherited.L, own))),

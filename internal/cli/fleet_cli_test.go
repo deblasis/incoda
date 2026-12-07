@@ -3,7 +3,10 @@ package cli
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -13,6 +16,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/deblasis/incoda/internal/fleet"
 	"github.com/deblasis/incoda/internal/lane"
@@ -578,5 +582,73 @@ func TestLocalJobCaptureIsRaw(t *testing.T) {
 	}
 	if out.String() != raw {
 		t.Fatalf("the capture must be byte-for-byte what the job wrote:\nwant %q\ngot  %q", raw, out.String())
+	}
+}
+
+// The explicit fleet commands must clear a remembered start failure before
+// they ask for a server; otherwise a fixed port stays blocked for two
+// minutes. The fake ensure asserts the marker is already gone at call time,
+// so removing either call site makes this test fail.
+func TestExplicitFleetStartClearsRememberedFailure(t *testing.T) {
+	dir := setupFleet(t)
+	cfg, _ := fleet.LoadConfig(dir)
+	cfg.Enabled = true
+	if err := fleet.SaveConfig(dir, cfg); err != nil {
+		t.Fatal(err)
+	}
+	marker := fleet.StartFailurePath(dir)
+	writeMarker := func() {
+		if err := os.MkdirAll(filepath.Dir(marker), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		b, _ := json.Marshal(map[string]any{"fingerprint": cfg.Fingerprint(), "at": time.Now(), "reason": "old failure"})
+		if err := os.WriteFile(marker, b, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	saved := fleetEnsure
+	defer func() { fleetEnsure = saved }()
+	for _, sub := range []string{"start", "enable"} {
+		writeMarker()
+		called := false
+		fleetEnsure = func(ctx context.Context, d, v string) (fleet.ServerState, error) {
+			called = true
+			if _, err := os.Stat(marker); err == nil {
+				t.Errorf("%s: the remembered failure was not cleared before ensure", sub)
+			}
+			return fleet.ServerState{}, errors.New("boom")
+		}
+		var out, errb bytes.Buffer
+		code := Main([]string{"fleet", sub}, &out, &errb)
+		if !called {
+			t.Fatalf("%s: ensure was not called", sub)
+		}
+		if code != ExitPeerUnreachable {
+			t.Fatalf("%s: want %d, got %d: %s%s", sub, ExitPeerUnreachable, code, out.String(), errb.String())
+		}
+	}
+}
+
+// With no local lane directory, the status readers must not join a relative
+// jobs/ path under the controller's working directory.
+func TestProgramStatusEmptyLaneDirDoesNotReadRelativePath(t *testing.T) {
+	wd := t.TempDir()
+	t.Chdir(wd)
+	ticket := fmt.Sprintf("%020d-%d.ticket", time.Now().UnixNano(), os.Getpid())
+	if err := os.MkdirAll("jobs", 0o700); err != nil {
+		t.Fatal(err)
+	}
+	rec := "\x1b]7501;state=working:id=build:msg=" + base64.StdEncoding.EncodeToString([]byte("LEAKME")) + "\x07"
+	if err := os.WriteFile(filepath.Join("jobs", strings.TrimSuffix(ticket, ".ticket")+".out"), []byte(rec), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	e := lane.Entry{Ticket: lane.Ticket{PID: os.Getpid(), PTY: true}, File: ticket}
+	if _, ok := programStatus("", e, nil); ok {
+		t.Fatal("an empty lane directory must not read a relative jobs/ path")
+	}
+	entry := e
+	fillEntryProgramStatus(&entry, "")
+	if entry.ProgramStatus != nil {
+		t.Fatal("fillEntryProgramStatus must skip an empty lane directory too")
 	}
 }

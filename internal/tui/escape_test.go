@@ -1,6 +1,8 @@
 package tui
 
 import (
+	"encoding/base64"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -130,5 +132,42 @@ func TestRemoteReportDisplayFieldsAreEscaped(t *testing.T) {
 		if !strings.Contains(joined, want) {
 			t.Fatalf("the escaped form %q must be visible as text:\n%s", want, joined)
 		}
+	}
+}
+
+// A remote report must not make the TUI read this machine's job captures,
+// even when a local queue of the same key has one. The remote screen shows
+// what the peer sent and nothing derived locally.
+func TestRemoteSourceDoesNotReadLocalJobFiles(t *testing.T) {
+	state := t.TempDir()
+	ticket := fmt.Sprintf("%020d-%d.ticket", time.Now().UnixNano(), os.Getpid())
+	jobDir := filepath.Join(state, "lanes", "builds", "jobs")
+	if err := os.MkdirAll(jobDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	rec := "\x1b]7501;state=working:id=build:msg=" + base64.StdEncoding.EncodeToString([]byte("LOCALLEAK")) + "\x07"
+	if err := os.WriteFile(filepath.Join(jobDir, strings.TrimSuffix(ticket, ".ticket")+".out"), []byte(rec), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	rep := &report.Report{Queues: []report.Queue{{
+		Key: "builds", Exists: true,
+		Holders: []lane.Entry{{Ticket: lane.Ticket{PID: os.Getpid(), PTY: true}, File: ticket}},
+	}}}
+	m := New(Options{
+		Dir:    state,
+		Killer: &fakeKiller{},
+		Load:   func() (*report.Report, error) { return rep, nil },
+		Sources: []Source{
+			{Name: "local", Load: func() (*report.Report, error) { return rep, nil }},
+			{Name: "evil", Remote: "100.0.0.2:1", Load: func() (*report.Report, error) { return rep, nil }},
+		},
+		Now: time.Now,
+	})
+	m.width, m.height = 120, 40
+	m = press(m, "p")
+	mm, _ := m.Update(reportMsg{src: 1, rep: fleet.SanitizeReport(rep)})
+	m = mm.(Model)
+	if len(m.status) != 0 {
+		t.Fatalf("a remote report read a local job capture: %+v", m.status)
 	}
 }

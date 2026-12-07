@@ -4,6 +4,9 @@ import (
 	"bytes"
 	"context"
 	"io"
+	"os"
+	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"testing"
@@ -137,5 +140,44 @@ func TestRemoteKillOutputKeepsLinesAndEscapesTheRest(t *testing.T) {
 	}
 	if !strings.Contains(got, `pid 7 released the lane`) {
 		t.Fatalf("the readable part must survive:\n%s", got)
+	}
+}
+
+// A fleet-dispatched run leaves the marker once the job is about to start,
+// and never when a lane refuses it first.
+func TestRunWritesAcquisitionMarkerOnlyWhenItStarts(t *testing.T) {
+	setupFleet(t)
+	if code := Main([]string{"config", "marker", "--pool", "builds"}, io.Discard, io.Discard); code != 0 {
+		t.Fatalf("link marker: %d", code)
+	}
+	marker := filepath.Join(t.TempDir(), "acquired")
+	t.Setenv("INCODA_FLEET_ACQUIRED", marker)
+	args := []string{"run", "--queue", "marker", "--"}
+	if runtime.GOOS == "windows" {
+		args = append(args, "cmd", "/c", "exit", "0")
+	} else {
+		args = append(args, "true")
+	}
+	if code := Main(args, io.Discard, io.Discard); code != 0 {
+		t.Fatalf("a successful run: %d", code)
+	}
+	if _, err := os.Stat(marker); err != nil {
+		t.Fatalf("a run that starts must write its acquired marker: %v", err)
+	}
+	// A refused run never starts: no marker, so the peer reads it as refused.
+	if code := Main([]string{"config", "closedmarker", "--close", "no"}, io.Discard, io.Discard); code != 0 {
+		t.Fatalf("close: %d", code)
+	}
+	marker2 := filepath.Join(t.TempDir(), "not-acquired")
+	t.Setenv("INCODA_FLEET_ACQUIRED", marker2)
+	code := Main([]string{"run", "--queue", "closedmarker", "--", "cmd", "/c", "exit", "0"}, io.Discard, io.Discard)
+	if runtime.GOOS != "windows" {
+		code = Main([]string{"run", "--queue", "closedmarker", "--", "true"}, io.Discard, io.Discard)
+	}
+	if code != ExitUsage {
+		t.Fatalf("a closed queue exits 120, got %d", code)
+	}
+	if _, err := os.Stat(marker2); !os.IsNotExist(err) {
+		t.Fatal("a refused run must not write the acquired marker")
 	}
 }

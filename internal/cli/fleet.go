@@ -69,7 +69,7 @@ func cmdFleet(args []string, stdout, stderr io.Writer) error {
 			// An explicit enable is a retry, not a background command: do
 			// not let a remembered start failure hold it off.
 			fleet.ClearStartFailure(dir)
-			st, err := fleet.EnsureServer(ctx, dir, incodaVersion())
+			st, err := fleetEnsure(ctx, dir, incodaVersion())
 			if err != nil {
 				// The opt-in above stands: the next command retries once the
 				// port is free. But this command's whole purpose was to start
@@ -151,7 +151,7 @@ func cmdFleet(args []string, stdout, stderr io.Writer) error {
 		return nil
 	case "start":
 		fleet.ClearStartFailure(dir)
-		st, err := fleet.EnsureServer(ctx, dir, incodaVersion())
+		st, err := fleetEnsure(ctx, dir, incodaVersion())
 		if errors.Is(err, fleet.ErrDisabled) {
 			return usagef("fleet is disabled; run: incoda fleet enable")
 		}

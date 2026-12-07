@@ -204,7 +204,9 @@ accepts the request; an unlinked lane, a required `--reason`, a closed key or
 a `--slots` disagreement refuses inside the peer's run, after the controller
 has already been told the job started. The controller's `status` shows that
 job as `refused` (the peer's run exited `120` without taking a lane), a job
-that ran and exited non-zero as `failed`, and only exit `0` as `finished`.
+that ran and exited non-zero as `failed`, and exit `0` as `finished`. A job
+with no end record (the peer restarted, or an older peer) also reads
+`finished`: the queue can no longer say otherwise.
 `incoda peers PEER --job JOB` prints the peer's reason.
 
 **Exit codes and files.** `<state>/fleet/config.json` holds the settings,
