@@ -120,9 +120,11 @@ func killRemote(peer, queue string, pid int, reason string, wait time.Duration, 
 		return fleetError(err, pr.Name)
 	}
 	if res.Output != "" {
-		fmt.Fprint(stdout, textsafe.Escape(res.Output))
-		if !strings.HasSuffix(res.Output, "\n") {
-			fmt.Fprintln(stdout)
+		// Line by line: a newline is structure, not an escape sequence, and
+		// escaping it printed a normal multi-line kill result as one line of
+		// \x0a. Everything else a peer sends is still escaped.
+		for _, line := range strings.Split(strings.TrimSuffix(res.Output, "\n"), "\n") {
+			fmt.Fprintln(stdout, textsafe.Escape(line))
 		}
 	}
 	if res.ExitCode != 0 {

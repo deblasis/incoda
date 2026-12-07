@@ -114,3 +114,28 @@ func TestRemoteKillRefusesAWaitItCannotHonour(t *testing.T) {
 		t.Fatalf("a refused kill must not reach the peer: %+v", fp.kills)
 	}
 }
+
+// Peer kill output keeps its line breaks and loses everything else that
+// could act on the terminal.
+func TestRemoteKillOutputKeepsLinesAndEscapesTheRest(t *testing.T) {
+	fp := newFakePeer(t)
+	fp.killAnswer = fleet.KillResult{ExitCode: 0, Output: "kill requested: pid 7\n\x1b]0;owned\x07pid 7 released the lane\n"}
+	setupFleet(t, fleet.Peer{Name: "lab", Host: "127.0.0.1", Port: fp.port, Token: "tok"})
+	var out, errb bytes.Buffer
+	if code := Main([]string{"kill", "--on", "lab", "--queue", "builds", "--pid", "7", "--reason", "r"}, &out, &errb); code != 0 {
+		t.Fatalf("kill: %d %s", code, errb.String())
+	}
+	got := out.String()
+	if strings.Contains(got, "\\x0a") {
+		t.Fatalf("a newline is not an escape and must not be printed as one:\n%s", got)
+	}
+	if strings.Count(got, "\n") < 3 {
+		t.Fatalf("the result must keep its line structure:\n%q", got)
+	}
+	if strings.Contains(got, "\x1b]0;owned\x07") {
+		t.Fatalf("a raw title-set sequence survived:\n%q", got)
+	}
+	if !strings.Contains(got, `pid 7 released the lane`) {
+		t.Fatalf("the readable part must survive:\n%s", got)
+	}
+}
