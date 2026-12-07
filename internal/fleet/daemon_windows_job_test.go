@@ -3,6 +3,7 @@
 package fleet
 
 import (
+	"context"
 	"errors"
 	"os"
 	"os/exec"
@@ -46,6 +47,18 @@ import (
 //     by accident.
 func init() {
 	if marker := argValue("-fleet.park="); marker != "" {
+		if argValue("-fleet.parked=") == "" {
+			// This copy was started by the scheduler's batch file, so it is
+			// attached to that batch's cmd.exe. The real server does not stay
+			// there: it starts itself again without a console and exits, so
+			// the batch finishes and no window or shell is left behind. The
+			// stand-in does the same, and the copy it starts is the server.
+			// The second marker is what stops this from repeating.
+			if err := startParkedConsoleless(marker); err != nil {
+				_ = os.WriteFile(marker+".start.err", []byte(err.Error()), 0o600)
+			}
+			os.Exit(0)
+		}
 		// The stand-in server does what the real one does first (Serve):
 		// it removes the launcher's task and batch file itself, so a
 		// launcher killed before readiness leaves nothing behind. The state
@@ -54,6 +67,15 @@ func init() {
 		if stateDir := filepath.Dir(marker); stateDir != "" && stateDir != "." {
 			_ = cleanLaunchResidue(stateDir, os.Stderr)
 		}
+		// Whether this process has a console, for the guard that the
+		// scheduler-started server is consoleless. A server attached to the
+		// batch file's cmd.exe shows a window, and closing that window kills it.
+		console := "noconsol"
+		var mode uint32
+		if windows.GetConsoleMode(windows.Handle(os.Stdout.Fd()), &mode) == nil {
+			console = "console"
+		}
+		_ = os.WriteFile(marker+".console", []byte(console), 0o600)
 		_ = os.WriteFile(marker, []byte(strconv.Itoa(os.Getpid())), 0o600)
 		for {
 			time.Sleep(time.Hour)
@@ -68,6 +90,19 @@ func init() {
 		// bare launch fall through into the whole suite.)
 		os.Exit(0)
 	}
+}
+
+// startParkedConsoleless starts this test binary again as the parked server,
+// with no console and its own process group, and returns without waiting.
+func startParkedConsoleless(marker string) error {
+	cmd := exec.Command(os.Args[0], "-fleet.park="+marker, "-fleet.parked=1")
+	cmd.Env = os.Environ()
+	cmd.Stdout, cmd.Stderr, cmd.Stdin = nil, nil, nil
+	DetachServer(cmd)
+	if err := cmd.Start(); err != nil {
+		return err
+	}
+	return cmd.Process.Release()
 }
 
 func argValue(prefix string) string {
@@ -184,6 +219,28 @@ func TestDetachedServerSurvivesTheSessionJob(t *testing.T) {
 	killProcess(serverPID)
 }
 
+// TestScheduledServerHasNoConsole: the server the scheduler starts must not
+// be attached to the batch file's cmd.exe. A server on that console shows a
+// window in the user's session, and closing the window kills the server: the
+// node drops out of the fleet by a click. The parked server records whether
+// it has a console when it starts.
+func TestScheduledServerHasNoConsole(t *testing.T) {
+	dir := t.TempDir()
+	session := runSessionJob(t, dir)
+	awaitServer(t, dir)
+	serverPID := readPid(t, filepath.Join(dir, "server.pid"))
+	endSession(t, session)
+	if !processAlive(serverPID) {
+		t.Fatalf("server pid %d did not survive the session", serverPID)
+	}
+	console := read(t, filepath.Join(dir, "server.pid.console"))
+	if console != "noconsol" {
+		t.Fatalf("the scheduler-started server has a console (%s): a window is showing, and closing it kills the server", console)
+	}
+	requireNoLaunchResidue(t, dir)
+	killProcess(serverPID)
+}
+
 // requireNoLaunchResidue waits for the server's own cleanup to land and then
 // checks that neither the scheduler task nor the batch file is left.
 func requireNoLaunchResidue(t *testing.T, dir string) {
@@ -205,6 +262,46 @@ func requireNoLaunchResidue(t *testing.T, dir string) {
 	t.Fatalf("launch residue left behind: task query err=%v, batch file err=%v", taskErr, batErr)
 }
 
+// The Task Scheduler splits an unquoted run value at its first space, so a
+// state directory under a profile with a space in its name would start a
+// program named after the first word of the path. The run value must be one
+// quoted path. The seam records what the launcher asks for; no task is made.
+func TestSchedulerRunValueKeepsASpacedPath(t *testing.T) {
+	stateDir := filepath.Join(t.TempDir(), "A B", "incoda")
+	var create []string
+	schtasks = func(args ...string) ([]byte, error) {
+		if len(args) > 0 && args[0] == "/Create" {
+			create = append([]string(nil), args...)
+		}
+		return nil, nil
+	}
+	t.Cleanup(func() {
+		schtasks = func(args ...string) ([]byte, error) {
+			return exec.Command("schtasks.exe", args...).CombinedOutput()
+		}
+	})
+	cmd := exec.Command(os.Args[0])
+	cmd.Env = append(os.Environ(), "INCODA_DIR="+stateDir)
+	cleanup, err := startViaScheduler(cmd)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cleanup()
+	if len(create) == 0 {
+		t.Fatal("the launcher never asked for the task to be created")
+	}
+	run := ""
+	for i, a := range create {
+		if a == "/TR" && i+1 < len(create) {
+			run = create[i+1]
+		}
+	}
+	want := filepath.Join(Dir(stateDir), "serve.cmd")
+	if run != `"`+want+`"` {
+		t.Fatalf("the run value must be the batch path in quotes, got %q", run)
+	}
+}
+
 // TestSchedulerCleanupLeavesNothingBehind checks the other half: the
 // scheduler's task and batch file are removed, and not before the server
 // exists (removing them on /Run's return is a race the scheduler loses).
@@ -219,6 +316,41 @@ func TestSchedulerCleanupLeavesNothingBehind(t *testing.T) {
 	endSession(t, session)
 	requireNoLaunchResidue(t, dir)
 	killProcess(readPid(t, filepath.Join(dir, "server.pid")))
+}
+
+// A launcher killed between creating the scheduled task and the server
+// starting leaves the task and the batch file behind, and no server ever
+// runs to remove them. The next incoda command must sweep them, not only a
+// server that manages to start.
+func TestInterruptedStartLeavesNoResidue(t *testing.T) {
+	dir := t.TempDir()
+	task := schedulerTaskName(dir)
+	bat := filepath.Join(Dir(dir), "serve.cmd")
+	if err := os.MkdirAll(Dir(dir), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(bat, []byte("@echo off\r\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// A real one-shot task in the past, as an interrupted start leaves it.
+	out, err := exec.Command("schtasks.exe", "/Create", "/TN", task, "/TR", bat, "/SC", "ONCE", "/ST", "00:00", "/F").CombinedOutput()
+	if err != nil {
+		t.Fatalf("create the residue task: %v: %s", err, out)
+	}
+	t.Cleanup(func() {
+		_, _ = exec.Command("schtasks.exe", "/Delete", "/TN", task, "/F").CombinedOutput()
+	})
+
+	if err := SaveConfig(dir, Config{Schema: Schema, Enabled: true, Port: 47941}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := EnsureToken(dir); err != nil {
+		t.Fatal(err)
+	}
+	fakeLauncher(t, true) // the launch fails at once: no server ever runs
+	_, _ = EnsureServer(context.Background(), dir, "test")
+
+	requireNoLaunchResidue(t, dir)
 }
 
 // runSessionJob starts the session helper, which must put itself in the job
@@ -258,6 +390,13 @@ func awaitServer(t *testing.T, dir string) {
 			t.Fatalf("the session helper could not start the server: %s", strings.TrimSpace(string(b)))
 		}
 		if b, err := os.ReadFile(pid); err == nil && strings.TrimSpace(string(b)) != "" {
+			// The server outlives the session job by design, so nothing else
+			// reaps it: a test that fails before its own kill would leave it
+			// parked on the machine. Registered here, where every test learns
+			// the pid, so it runs whether the test passes or fails. A kill of
+			// an already-dead pid is a no-op.
+			serverPID, _ := strconv.Atoi(strings.TrimSpace(string(b)))
+			t.Cleanup(func() { killProcess(serverPID) })
 			return
 		}
 		time.Sleep(100 * time.Millisecond)

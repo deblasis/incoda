@@ -21,14 +21,16 @@ const (
 // detachedFlags is what every direct start of the server asks for.
 const detachedFlags = createDetachedProcess | createNewProcessGroup | createNoWindow
 
-// detachDaemon configures the server's start so that it has no console and
+// DetachServer configures the server's start so that it has no console and
 // its own process group. The caller still calls cmd.Start.
 //
 // On its own this does not make the server outlive the session that started
 // it: see startDetached.
-func detachDaemon(cmd *exec.Cmd) {
+func DetachServer(cmd *exec.Cmd) {
 	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true, CreationFlags: detachedFlags}
 }
+
+func detachDaemon(cmd *exec.Cmd) { DetachServer(cmd) }
 
 // startDetached starts the server so that it outlives the process and the
 // session that launched it, which a console-less start alone does not do.
@@ -152,7 +154,7 @@ func startViaScheduler(cmd *exec.Cmd) (cleanup func(), err error) {
 	}
 
 	run := func(args ...string) error {
-		out, err := exec.Command("schtasks.exe", args...).CombinedOutput()
+		out, err := schtasks(args...)
 		if err != nil {
 			return fmt.Errorf("schtasks %s: %v: %s", strings.Join(args, " "), err, strings.TrimSpace(string(out)))
 		}
@@ -160,7 +162,12 @@ func startViaScheduler(cmd *exec.Cmd) (cleanup func(), err error) {
 	}
 	// /RL LIMITED: the server runs as this user with this user's rights, not
 	// elevated. /IT: interactive, so no password is stored anywhere.
-	if err := run("/Create", "/TN", task, "/TR", bat, "/SC", "ONCE", "/ST", "00:00",
+	// The run value is one quoted path: schtasks stores /TR verbatim and the
+	// Task Scheduler splits an unquoted one at the first space, so a state
+	// directory under a profile with a space in its name would start a
+	// program named after the first word of the path. Quoting is how schtasks
+	// is told the whole value is the program.
+	if err := run("/Create", "/TN", task, "/TR", `"`+bat+`"`, "/SC", "ONCE", "/ST", "00:00",
 		"/F", "/RL", "LIMITED", "/IT"); err != nil {
 		_ = os.Remove(bat)
 		return nil, err
@@ -176,6 +183,11 @@ func startViaScheduler(cmd *exec.Cmd) (cleanup func(), err error) {
 	return cleanup, nil
 }
 
+// schtasks runs the Task Scheduler's command-line tool. It is a variable so a
+// test can record what the launcher asks for without creating a task.
+var schtasks = func(args ...string) ([]byte, error) {
+	return exec.Command("schtasks.exe", args...).CombinedOutput()
+}
 // cleanLaunchResidue removes the scheduler task and batch file that a
 // scheduler start of this server leaves behind. It is idempotent: a direct
 // start never created them, and a task that does not exist is not an error.
