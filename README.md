@@ -119,6 +119,90 @@ State lives in one place per user (`%LOCALAPPDATA%\incoda` on Windows,
 `~/Library/Application Support/incoda` on macOS, `$XDG_STATE_HOME/incoda` on
 Linux) and nothing is ever resolved from the working directory.
 
+## Fleet
+
+Fleet is off until `incoda fleet enable` on that machine. When it is on, any
+`run`, `status`, `queues`, `watch` or `peers` also keeps this instance's
+listener up, so a machine that is doing work is a machine you can look at.
+The listener binds loopback plus the machine's Tailscale addresses by
+default; it never listens on a public interface unless `fleet bind` says so
+explicitly.
+
+```bash
+incoda fleet enable           # opt in and start the listener
+incoda fleet remote on        # accept run/kill from a controller (token still required)
+incoda fleet token            # print this instance's token
+incoda peers                  # LOCAL first, then REMOTE peers
+incoda peers hermes           # hermes' queues, read-only
+incoda run --on hermes --dir C:/wt/project --queue builds -- zig build
+incoda kill --on hermes --queue builds --pid 4711 --reason "superseded"
+```
+
+**Discovery.** With Tailscale installed, `incoda peers` runs
+`tailscale status --json`, keeps online peers, and probes each one's fleet
+port. Peers found that way are read-only until a manual entry supplies a
+token. Without Tailscale, only manual peers work; there is no second
+discovery mechanism and no broadcast.
+
+```bash
+incoda fleet add hermes 100.117.227.41 --token <hermes' token>
+incoda fleet rm hermes
+```
+
+A manual entry wins the address when its name or host:port matches a
+discovered peer, and dedupes to one row. Two instances on one host with
+different ports stay two rows.
+
+**Control is opt-in twice.** The target must have `remote control` on, and
+the controller must hold the target's token. Tailnet membership alone never
+authorizes a run or a kill; it authorizes reads. Everything crosses the
+WireGuard path that Tailscale already provides, and the token is sent as a
+bearer header, so do not point `fleet bind` at an untrusted plaintext LAN.
+
+On Windows the first inbound connection needs a firewall rule for the fleet
+port; Windows does not ask on behalf of a detached process. Add one for the
+private profile (Tailscale's interface is Private):
+
+```powershell
+New-NetFirewallRule -DisplayName "incoda fleet" -Direction Inbound `
+  -Protocol TCP -LocalPort 47811 -Profile Private -Action Allow
+```
+
+Discovery probes the default port on every online tailnet peer. A peer on a
+different port is still reachable, but only through a manual entry with
+`--port`. A peer that runs no incoda listener is not listed: only machines
+that answer as incoda are peers.
+
+**Remote jobs are ordinary local jobs.** The peer spawns its own `incoda
+run --pty=false` with a detached process, so the job survives the server.
+The peer's server starts the job with a clean `INCODA_*` environment, so a
+server autostarted inside a held lane cannot make the remote job look nested,
+and no tripwire manifest is trusted unless the remote command opts in
+locally.
+The controller records `{peer, job, pid, queue}` under
+`<state>/fleet/dispatched.json`; `status` and `queues` then append a REMOTE
+section, and `status --json` gains a `fleet` object. Output is captured in
+`<state>/fleet/jobs/<job>.log` on the peer and read with `incoda peers
+PEER --job JOB`.
+
+The peer's own run rules still apply. A remote run is accepted when the peer
+accepts the request; an unlinked lane, a required `--reason`, a closed key or
+a `--slots` disagreement refuses inside the peer's run and lands in the job's
+capture, not in the controller's exit status. `incoda peers PEER` and the
+job output are where to read that refusal.
+
+**Exit codes and files.** `<state>/fleet/config.json` holds the settings,
+`<state>/fleet/token` the credential (0600), `server.json` the live
+listener, `server.log` the detached server's log. A refused control exits
+`133`; an unreachable peer exits `134`. `fleet start` and `fleet stop` are
+for scripts; ordinary commands start the server themselves when fleet is
+enabled.
+
+The watch screen switches instances with `p`: the local overview keeps its
+`LOCAL` badge, a peer screen carries a `REMOTE` badge, the peer name and its
+address, and its kill and pty doors are closed with a visible reason.
+`incoda watch --peer hermes` starts on that peer.
+
 ## PATH tripwires
 
 PATH shims are best effort. They are reached only by a POSIX-style `PATH`
@@ -292,9 +376,12 @@ for them.
 | Command | What it does |
 |---|---|
 | `incoda run --queue KEY[,KEY...] [--pool P,P] [--slots N] [--exclusive] [--max-cpu PCT] [--idle-for DUR] [--max-run DUR] [--stall DUR] [--wait DUR] [--reason TEXT] [--owner WHO] [--pty=false] [--trust-tripwires] -- <cmd...>` | Acquire a slot on every key named, run the command, release on every exit path. `--pool` takes a subset of the key's linked pools for this run only. `--wait` takes a Go duration (`30m`) or bare seconds (`1800`); `0` fails fast, negative waits forever, default `30m`, and one budget covers the whole list. `--owner` (or `INCODA_OWNER`) names the session or worktree that queued the job. `--pty`/`--pty=false` choose console or pipes per job; on Windows the default is a pseudo-console (see [PTY jobs](#pty-jobs)). `--trust-tripwires` opts this run in to the repository's [PATH tripwires](#path-tripwires); without it the manifest is not read. A gated run starts only after whole-machine CPU% stays below `PCT` for `DUR` (advisory, shares `--wait`, exit `121` on expiry; runs without the flags bypass the gate). `--max-run DUR` kills the job once it has held the lane for `DUR`, and `--stall DUR` kills it when its whole process tree has used no CPU time for `DUR` (see [Run limits](#run-limits)). |
+| `incoda run --on PEER --dir DIR [run flags] -- <cmd...>` | Dispatch the same run to a discovered instance. The peer's ticket is the job; this machine records the dispatch so `status` and `queues` keep naming it. Remote jobs run with `--pty=false` and their merged output is kept on the peer. Needs the peer's token and `remote control` enabled there. |
+| `incoda peers [NAME] [--json] [--job ID]` | The fleet as this instance sees it: `LOCAL` first, then every reachable peer as `REMOTE` with its address, version, control state and whether it can be controlled. `NAME` opens that peer's queues read-only; `--job ID` prints a fleet-dispatched job's captured output. |
+| `incoda fleet status \| enable \| disable \| remote on\|off \| discovery on\|off \| port N \| bind ADDR[,ADDR] [--clear] \| add NAME HOST[:PORT] [--token TOKEN] \| rm NAME \| token \| start \| stop` | This instance's fleet settings and listener. `enable` writes the opt-in and starts the server; `remote on` allows inbound control (a token is still required); `token` prints the credential a controller must copy. `bind` without `--clear` replaces the default loopback+Tailscale listener list; `0.0.0.0`/`::` is accepted only there. |
 | `incoda config KEY [--slots N] [--description TEXT] [--require-reason] [--close MSG \| --open] [--pool P,P [--replace] \| --add-pool P,P \| --remove-pool P,P \| --unlink] [--quiet-machine[=false]] [--max-run DUR] [--stall DUR] [--wait DUR]` | Show or set a queue's standing configuration: default slots, a description for `status` and `watch`, whether a run must carry `--reason`, a closing message that refuses every run, the link to the machine-wide pools the key's jobs take, and the default `--max-run` and `--stall` its runs take (`0` clears one). |
 | `incoda status [--queue KEY] [--all] [--json]` | Holders and waiters in arrival order, with pid, elapsed time, command, working directory and reason. A `🖥️` marks every pty-mode job; a job's own OSC 7501 status badges that mark with its state as a glyph and its progress (`🖥️ 🔄 40%`), its message ending the line — except `done`, which is believed only once the run's process is gone. A holder that asked for the queue alone and whose ticket is readable shows `(exclusive)`, and `--json` carries `exclusive_holder: true` for that queue; the field is absent when false, and `effective_slots` is still the queue's width. A ticket whose payload cannot be read is listed under `holders` with `holding: false` and its `payload_error`, printed as `UNREADABLE` and counted against the lane without a started slot; the header counts started holders and names unreadable tickets next to the fraction. `--json` is a stable, versioned schema for scripts. |
-| `incoda watch [--queue KEY] [--interval 2s] [--once \| --plain]` | The live screen. With no key, an overview of every queue: state, holders, waiters, oldest wait, what each guards, and the memory gauge; click or enter opens a queue, `k` kills the selected job after asking for a reason, `K` forces. Pty jobs carry a `🖥️`; `enter` on one streams its captured output live in a fixed window (scroll with the arrows, PgUp/PgDn and Home; End follows the tail), ends by itself when the job does and shows the exit code it recorded — viewing is open to everyone. Mouse: click to select, double-click to open, wheel to move. `--queue` opens one queue directly. On a pipe, or with `--once` or `--plain`, it repaints the plain `status` text instead. |
+| `incoda watch [--queue KEY] [--peer NAME] [--interval 2s] [--once \| --plain]` | The live screen. With no key, an overview of every queue: state, holders, waiters, oldest wait, what each guards, and the memory gauge; click or enter opens a queue, `k` kills the selected job after asking for a reason, `K` forces. Pty jobs carry a `🖥️`; `enter` on one streams its captured output live in a fixed window (scroll with the arrows, PgUp/PgDn and Home; End follows the tail), ends by itself when the job does and shows the exit code it recorded — viewing is open to everyone. Mouse: click to select, double-click to open, wheel to move. `--queue` opens one queue directly. `p` cycles the local instance and every discovered peer; a remote screen says `REMOTE`, names the peer and its address, and is read-only. On a pipe, or with `--once` or `--plain`, it repaints the plain `status` text instead. |
 | `incoda queues` | Every queue with state on this machine, and whether it is busy. A holder that asked for the queue alone and whose ticket is readable is marked `(exclusive)`; an unreadable payload cannot carry the bit. Unreadable tickets are counted against the lane and named next to the fraction; the counts are counts, and `status` is where the barrier and its waiters are visible. |
 | `incoda kill --queue KEY --pid N --reason TEXT [--wait 5s] [--force]` | Ask a holder or waiter to stop. Its own `incoda` notices within a poll, prints who killed it and why on its stderr, takes its job tree down and exits `124`. `--force` terminates a participant that does not answer. |
 | `incoda attach --queue KEY --pid N` | Stream a pty job's output live, from its start, read-only, until the job's run process is gone. Viewing is open to everyone; typing at the job is `answer`'s business and stays owner-gated. |
@@ -310,7 +397,9 @@ while still queued or waiting for idle,
 `122` state unusable, `123` spawn failure, `124` killed through the lane,
 `125` a kill that was not acknowledged, `126` an answer no run took in
 time, `130` interrupted while queueing, `131` the job was ended by
-`--max-run`, `132` the job was ended by `--stall`. The two limit codes sit
+`--max-run`, `132` the job was ended by `--stall`, `133` the fleet peer
+refused control (disabled, missing or wrong token), `134` the fleet peer
+did not answer. The two limit codes sit
 above the others so a caller can tell "stopped by the limit" from "failed"
 (the child's own code) and from "killed by a person" (`124`); as with every
 code above 124, a child that exits with the same number by itself cannot be

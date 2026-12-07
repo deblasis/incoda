@@ -1,0 +1,129 @@
+package cli
+
+import (
+	"context"
+	"fmt"
+	"io"
+	"strings"
+	"time"
+
+	"github.com/deblasis/incoda/internal/colorize"
+	"github.com/deblasis/incoda/internal/fleet"
+	"github.com/deblasis/incoda/internal/lane"
+)
+
+type remoteRunParams struct {
+	Peer      string
+	Dir       string
+	Keys      []string
+	Pools     []string
+	Slots     int
+	Exclusive bool
+	Reason    string
+	Owner     string
+	Command   []string
+	Wait      string
+	MaxRun    string
+	Stall     string
+	MaxCPUPct float64
+	IdleFor   string
+}
+
+// dispatchRemote sends a job to a peer and records it locally so `status`
+// and `queues` can name the remote work afterward. The job outlives this
+// command; the peer's ticket is the source of truth from here.
+func dispatchRemote(ctx context.Context, params remoteRunParams, stderr io.Writer, p colorize.Palette) error {
+	dir, cfg, err := fleetConfig()
+	if err != nil {
+		return err
+	}
+	ctx, cancel := context.WithTimeout(ctx, 25*time.Second)
+	defer cancel()
+	pr, _ := fleet.Resolve(ctx, cfg, fleet.PeerName(), params.Peer, fleet.DiscoverDeps{})
+	if pr.Name == "" {
+		return usagef("no peer named %q; run incoda peers to see what is discoverable", params.Peer)
+	}
+	if !pr.Reachable {
+		return exitWith(ExitPeerUnreachable, "REMOTE %s at %s is unreachable: %s", pr.Name, pr.Address(), pr.Err)
+	}
+	if pr.Token == "" {
+		return exitWith(ExitFleetRefused, "REMOTE %s has no token on this machine; add one first: incoda fleet add %s %s --token <token>", pr.Name, pr.Name, pr.Host)
+	}
+	if !pr.RemoteControl {
+		return exitWith(ExitFleetRefused, "REMOTE %s has remote control disabled (on that machine: incoda fleet remote on)", pr.Name)
+	}
+	req := fleet.RunRequest{
+		Queues: params.Keys, Pools: params.Pools, Slots: params.Slots, Exclusive: params.Exclusive,
+		Reason: params.Reason, Owner: params.Owner, Dir: params.Dir, Command: params.Command,
+		Wait: params.Wait, MaxRun: params.MaxRun, Stall: params.Stall,
+		MaxCPUPct: params.MaxCPUPct, IdleFor: params.IdleFor,
+	}
+	cl := fleet.NewClient(pr.Candidate)
+	defer cl.Close()
+	res, err := cl.Run(ctx, req)
+	if err != nil {
+		return fleetError(err, pr.Name)
+	}
+	rec := fleet.Dispatched{
+		Peer: pr.Name, Job: res.Job, Queue: res.Queue, PID: res.PID,
+		Command: params.Command, Owner: params.Owner, Started: res.Started,
+		At: time.Now().UnixNano(),
+	}
+	if err := fleet.RecordDispatched(dir, rec); err != nil {
+		fmt.Fprintf(stderr, "incoda: could not record the remote job locally: %v\n", err)
+	}
+	fmt.Fprintf(stderr, "%s job %s started on %s %s (queue %s, pid %d)\n",
+		p.BoldYellow("fleet:"), p.Bold(res.Job), p.BoldYellow("REMOTE"), p.Bold(pr.Name), res.Queue, res.PID)
+	fmt.Fprintf(stderr, "%s\n", p.Dim("output: incoda peers "+pr.Name+" --job "+res.Job+" · status: incoda peers "+pr.Name))
+	return nil
+}
+
+func killRemote(peer, queue string, pid int, reason string, wait time.Duration, force bool, stdout io.Writer) error {
+	_, cfg, err := fleetConfig()
+	if err != nil {
+		return err
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
+	defer cancel()
+	pr, _ := fleet.Resolve(ctx, cfg, fleet.PeerName(), peer, fleet.DiscoverDeps{})
+	if pr.Name == "" {
+		return usagef("no peer named %q; run incoda peers", peer)
+	}
+	if !pr.Reachable {
+		return exitWith(ExitPeerUnreachable, "REMOTE %s at %s is unreachable: %s", pr.Name, pr.Address(), pr.Err)
+	}
+	if pr.Token == "" {
+		return exitWith(ExitFleetRefused, "REMOTE %s has no token on this machine; add one first: incoda fleet add %s %s --token <token>", pr.Name, pr.Name, pr.Host)
+	}
+	cl := fleet.NewClient(pr.Candidate)
+	defer cl.Close()
+	res, err := cl.Kill(ctx, fleet.KillRequest{
+		Queue: queue, PID: pid, Reason: reason, Force: force, Wait: wait.String(),
+	})
+	if err != nil {
+		return fleetError(err, pr.Name)
+	}
+	if res.Output != "" {
+		fmt.Fprint(stdout, res.Output)
+		if !strings.HasSuffix(res.Output, "\n") {
+			fmt.Fprintln(stdout)
+		}
+	}
+	if res.ExitCode != 0 {
+		return &exitCode{code: res.ExitCode, msg: fmt.Sprintf("REMOTE %s: kill exited %d", pr.Name, res.ExitCode)}
+	}
+	fmt.Fprintf(stdout, "REMOTE %s: kill accepted\n", pr.Name)
+	return nil
+}
+
+func fleetConfig() (string, fleet.Config, error) {
+	dir, err := lane.StateDir()
+	if err != nil {
+		return "", fleet.Config{}, exitWith(ExitState, "cannot resolve state directory: %v", err)
+	}
+	cfg, err := fleet.LoadConfig(dir)
+	if err != nil {
+		return "", fleet.Config{}, exitWith(ExitState, "%v", err)
+	}
+	return dir, cfg, nil
+}

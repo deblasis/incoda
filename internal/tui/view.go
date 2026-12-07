@@ -72,10 +72,21 @@ func clipLines(s string, rows int) string {
 func (m Model) renderHeader(w int) string {
 	st := m.st
 	left := st.brand.Render("incoda") + " " + st.accent.Render("watch")
+	if m.remote() {
+		left += " " + st.badgeRemote.Render("REMOTE") + " " + st.bold.Render(m.source().Name)
+	} else {
+		left += " " + st.badgeLocal.Render("LOCAL")
+	}
 	leftW := lipgloss.Width(left)
 	midText := ""
 	if m.rep != nil {
-		midText = m.rep.Host + "  state: " + m.rep.StateDirSource
+		if m.remote() {
+			// The badge already names the instance; the address is the new
+			// fact, not the peer's hostname repeated.
+			midText = m.source().Remote
+		} else {
+			midText = m.rep.Host + "  state: " + m.rep.StateDirSource
+		}
 	}
 	rightText := m.opt.Now().Format("15:04:05")
 	if m.rep != nil && m.rep.Version != "" {
@@ -109,10 +120,22 @@ func (m Model) renderHeader(w int) string {
 // renderBanner is the banner of a state directory not upgraded yet (spec
 // 3.2): watch shows the old layout read only and says so.
 func (m Model) renderBanner(w int) string {
-	if m.rep == nil || m.rep.Banner == "" {
-		return ""
+	var lines []string
+	if m.rep != nil && m.rep.Banner != "" {
+		lines = append(lines, m.st.accent.Render(trunc("incoda: "+m.rep.Banner, w)))
 	}
-	return m.st.accent.Render(trunc("incoda: "+m.rep.Banner, w))
+	if m.remote() {
+		text := "remote view of " + m.source().Name
+		if m.source().Remote != "" {
+			text += " (" + m.source().Remote + ")"
+		}
+		text += " · read-only"
+		if len(m.sources) > 1 {
+			text += " · p switches instance"
+		}
+		lines = append(lines, m.st.accent.Render(trunc(text, w)))
+	}
+	return strings.Join(lines, "\n")
 }
 
 // renderGauge is the memory readout as a bar, plus a simple CPU percentage
@@ -121,6 +144,9 @@ func (m Model) renderGauge(w int) string {
 	st := m.st
 	if m.rep == nil {
 		if m.loadErr != nil {
+			if m.remote() {
+				return st.toastErr.Render("REMOTE " + m.source().Name + " is unreachable: " + m.loadErr.Error())
+			}
 			return st.toastErr.Render("cannot read the state directory: " + m.loadErr.Error())
 		}
 		return st.dim.Render("loading…")
@@ -284,7 +310,11 @@ func (m Model) renderQueueSummary(q *report.Queue, w int) string {
 		if len(q.Waiting) > 0 {
 			return st.dim.Render("  waiters but no holder; the next scan will hand over")
 		}
-		return st.dim.Render("  nobody holds " + q.Key + "; enter opens it, k inside kills")
+		hint := "  nobody holds " + q.Key + "; enter opens it"
+		if !m.remote() {
+			hint += ", k inside kills"
+		}
+		return st.dim.Render(hint)
 	}
 	parts := make([]string, 0, len(q.Holders))
 	for _, e := range q.Holders {
@@ -688,14 +718,31 @@ func (m Model) renderBottom(w int) string {
 	switch m.screen {
 	case screenOverview:
 		help = "↑/↓ or wheel · click select · double-click open · enter open · r refresh · ? help · q quit"
+		if len(m.sources) > 1 {
+			help = "↑/↓ or wheel · click select · enter open · p switch instance · r refresh · ? help · q quit"
+		}
 		if m.help {
 			help += "\n" + "inside a queue: k kills the selected job with a reason, K forces it · every kill is logged with who and why"
+			if len(m.sources) > 1 {
+				help += "\n" + "p cycles the local instance and every discovered peer; a remote view is read-only and says REMOTE in the header"
+			}
 		}
 	case screenQueue:
+		remoteHint := ""
+		if m.remote() {
+			remoteHint = " · read-only"
+		}
 		if m.single {
-			help = "↑/↓ or wheel · click select · k kill · K force-kill · enter pty output · r refresh · q quit"
+			help = "↑/↓ or wheel · click select · k kill · K force-kill · enter pty output · r refresh · q quit" + remoteHint
 		} else {
-			help = "↑/↓ or wheel · click select · k kill · K force-kill · enter pty output · r refresh · esc back · q quit"
+			help = "↑/↓ or wheel · click select · k kill · K force-kill · enter pty output · r refresh · esc back · q quit" + remoteHint
+		}
+		if m.remote() {
+			help = "↑/↓ or wheel · click select · p switch instance · r refresh · esc back · q quit"
+			if m.single {
+				help = "↑/↓ or wheel · click select · p switch instance · r refresh · q quit"
+			}
+			help += " · read-only remote"
 		}
 	case screenPty:
 		help = "drag to select · y copy · esc back · ↑/↓ or wheel scroll · PgUp/PgDn page · End follows the tail"

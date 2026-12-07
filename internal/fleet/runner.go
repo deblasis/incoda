@@ -1,0 +1,175 @@
+package fleet
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/deblasis/incoda/internal/atomicfile"
+)
+
+// ExecRunner starts a job by spawning this same incoda binary with ordinary
+// run flags. The job is detached: it writes its own ticket, so it survives a
+// server restart and is stopped through the lane like any local run.
+type ExecRunner struct {
+	Exe      string
+	StateDir string
+	Env      []string // optional; defaults to the server's environment
+}
+
+// Run implements Runner.
+func (r *ExecRunner) Run(req RunRequest) (RunResult, error) {
+	job, err := NewJobID()
+	if err != nil {
+		return RunResult{}, err
+	}
+	if err := os.MkdirAll(JobsDir(r.StateDir), 0o700); err != nil {
+		return RunResult{}, err
+	}
+	dir, err := os.OpenFile(filepath.Join(JobsDir(r.StateDir), job+".log"), os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
+	if err != nil {
+		return RunResult{}, err
+	}
+	defer dir.Close()
+
+	argv, err := runArgv(req)
+	if err != nil {
+		return RunResult{}, err
+	}
+	cmd := exec.Command(r.Exe, argv...)
+	cmd.Dir = req.Dir
+	cmd.Env = append(scrubEnv(r.env()), "INCODA_DIR="+r.StateDir)
+	cmd.Stdout = dir
+	cmd.Stderr = dir
+	// A remote job gets no stdin: the caller is not at the peer's terminal.
+	cmd.Stdin = nil
+	detach(cmd)
+	if err := cmd.Start(); err != nil {
+		return RunResult{}, fmt.Errorf("starting the peer's run: %w", err)
+	}
+	go func() { _ = cmd.Wait() }()
+
+	res := RunResult{
+		Peer:    PeerName(),
+		Queue:   strings.Join(req.Queues, ","),
+		Job:     job,
+		PID:     cmd.Process.Pid,
+		Started: time.Now().UTC().Format(time.RFC3339),
+	}
+	idx, _ := json.MarshalIndent(map[string]any{
+		"job":     job,
+		"pid":     res.PID,
+		"queue":   res.Queue,
+		"command": req.Command,
+		"dir":     req.Dir,
+		"owner":   req.Owner,
+		"started": res.Started,
+	}, "", "  ")
+	_ = atomicfile.Write(filepath.Join(JobsDir(r.StateDir), job+".json"), append(idx, '\n'), 0o600)
+	return res, nil
+}
+
+// scrubEnv removes every inherited INCODA_* variable. A server started from
+// inside a run inherits that run's INCODA_HELD, and a job spawned by the
+// server would then look like a nested run of the original lane. The remote
+// job is a fresh top-level run; only its state directory is inherited, and
+// the caller sets that explicitly.
+func scrubEnv(env []string) []string {
+	out := make([]string, 0, len(env))
+	for _, e := range env {
+		if strings.HasPrefix(e, "INCODA_") {
+			continue
+		}
+		out = append(out, e)
+	}
+	return out
+}
+
+func (r *ExecRunner) env() []string {
+	if r.Env != nil {
+		return r.Env
+	}
+	return os.Environ()
+}
+
+// runArgv builds the peer's command line from fields, never from a caller's
+// argv. That keeps a token-holder from smuggling flags the client did not
+// validate, and it keeps `--` meaning what it means.
+func runArgv(req RunRequest) ([]string, error) {
+	argv := []string{"run", "--queue", strings.Join(req.Queues, ","), "--pty=false"}
+	if len(req.Pools) > 0 {
+		argv = append(argv, "--pool", strings.Join(req.Pools, ","))
+	}
+	if req.Slots > 0 {
+		argv = append(argv, "--slots", strconv.Itoa(req.Slots))
+	}
+	if req.Exclusive {
+		argv = append(argv, "--exclusive")
+	}
+	if req.MaxCPUPct > 0 {
+		argv = append(argv, "--max-cpu", strconv.FormatFloat(req.MaxCPUPct, 'f', -1, 64))
+		if req.IdleFor != "" {
+			argv = append(argv, "--idle-for", req.IdleFor)
+		}
+	}
+	if req.Reason != "" {
+		argv = append(argv, "--reason", req.Reason)
+	}
+	if req.Owner != "" {
+		argv = append(argv, "--owner", req.Owner)
+	}
+	if req.Wait != "" {
+		argv = append(argv, "--wait", req.Wait)
+	}
+	if req.MaxRun != "" {
+		argv = append(argv, "--max-run", req.MaxRun)
+	}
+	if req.Stall != "" {
+		argv = append(argv, "--stall", req.Stall)
+	}
+	if len(req.Command) == 0 {
+		return nil, errors.New("run needs a command")
+	}
+	argv = append(argv, "--")
+	argv = append(argv, req.Command...)
+	return argv, nil
+}
+
+// Kill implements Runner by spawning `incoda kill` and passing its exit code
+// through. A refusal (no such participant, remote kill timing out) is a
+// result, not a transport error.
+func (r *ExecRunner) Kill(req KillRequest) (KillResult, error) {
+	argv := []string{"kill", "--queue", req.Queue, "--pid", strconv.Itoa(req.PID), "--reason", req.Reason}
+	if strings.TrimSpace(req.Wait) != "" {
+		argv = append(argv, "--wait", req.Wait)
+	}
+	if req.Force {
+		argv = append(argv, "--force")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, r.Exe, argv...)
+	cmd.Dir = r.StateDir
+	cmd.Env = append(scrubEnv(r.env()), "INCODA_DIR="+r.StateDir)
+	out, err := cmd.CombinedOutput()
+	res := KillResult{Output: string(out)}
+	if err == nil {
+		return res, nil
+	}
+	var ee *exec.ExitError
+	if errors.As(err, &ee) {
+		res.ExitCode = ee.ExitCode()
+		return res, nil
+	}
+	if ctx.Err() != nil {
+		return res, fmt.Errorf("kill did not finish before the fleet timeout")
+	}
+	return res, err
+}

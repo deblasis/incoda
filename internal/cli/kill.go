@@ -27,12 +27,14 @@ func cmdKill(args []string, stdout, stderr io.Writer) error {
 	fs := newFlagSet("kill", stderr)
 	queue := fs.String("queue", "", "queue key (defaults to $INCODA_QUEUE)")
 	pid := fs.Int("pid", 0, "pid of the holder or waiter, as status shows it")
+	on := fs.String("on", "", "send the kill to a discovered peer instead of this machine")
 	reason := fs.String("reason", "", "why; the killed job's owner reads this on their stderr and the log keeps it")
 	wait := fs.Duration("wait", 5*time.Second, "how long to give the participant to acknowledge before giving up, or terminating it with --force")
 	force := fs.Bool("force", false, "terminate the participant's process if it does not acknowledge within --wait (an older incoda is always ended with its whole job, with or without it)")
 	noColor := fs.Bool("no-color", false, "never emit ANSI color, even on a terminal (the NO_COLOR environment variable does the same)")
 	fs.Usage = func() {
-		fmt.Fprintf(stderr, "usage: incoda kill --queue KEY --pid N --reason TEXT [--wait 5s] [--force]\n\n")
+		fmt.Fprintf(stderr, "usage: incoda kill --queue KEY --pid N --reason TEXT [--wait 5s] [--force]\n")
+		fmt.Fprintf(stderr, "       incoda kill --on PEER --queue KEY --pid N --reason TEXT [--wait 5s] [--force]\n\n")
 		fs.PrintDefaults()
 	}
 	if err := fs.Parse(args); err != nil {
@@ -48,6 +50,9 @@ func cmdKill(args []string, stdout, stderr io.Writer) error {
 	key, err := resolveKey(*queue)
 	if err != nil {
 		return err
+	}
+	if *on != "" {
+		return killRemote(*on, key, *pid, *reason, *wait, *force, stdout)
 	}
 	// kill addresses the layout it finds and never creates a lane, never
 	// migrates and never takes machine.lock (spec 3.2). An older incoda

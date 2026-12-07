@@ -1,0 +1,340 @@
+package cli
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"os/signal"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/deblasis/incoda/internal/fleet"
+	"github.com/deblasis/incoda/internal/lane"
+)
+
+// cmdFleet edits this instance's fleet settings and controls the local
+// listener. It deliberately does not touch the lane layout: fleet is a
+// separate file under the state directory, so a peer can run a newer incoda
+// without a migration.
+const fleetUsage = `usage: incoda fleet status | enable | disable | remote on|off | discovery on|off
+       incoda fleet port N | bind ADDR[,ADDR] [--clear]
+       incoda fleet add NAME HOST[:PORT] [--token TOKEN] | rm NAME | token
+       incoda fleet start | stop
+
+fleet is off until enable. enable starts a per-user listener on loopback and
+the machine's Tailscale addresses. remote on accepts run/kill from a controller
+that holds this instance's token (incoda fleet token). bind replaces the
+listener list; 0.0.0.0/:: is accepted only there.
+`
+
+func cmdFleet(args []string, stdout, stderr io.Writer) error {
+	if len(args) == 0 {
+		return usagef("fleet needs a subcommand: status, enable, disable, remote, discovery, port, bind, add, rm, token, start, stop")
+	}
+	if args[0] == "-h" || args[0] == "--help" || args[0] == "help" {
+		fmt.Fprint(stdout, fleetUsage)
+		return nil
+	}
+	sub, rest := args[0], args[1:]
+	dir, err := lane.StateDir()
+	if err != nil {
+		return exitWith(ExitState, "cannot resolve state directory: %v", err)
+	}
+	cfg, err := fleet.LoadConfig(dir)
+	if err != nil {
+		return exitWith(ExitState, "%v", err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
+	defer cancel()
+
+	switch sub {
+	case "status":
+		return fleetStatus(ctx, dir, cfg, stdout)
+	case "enable", "disable":
+		cfg.SetEnabled(sub == "enable")
+		if err := fleet.SaveConfig(dir, cfg); err != nil {
+			return exitWith(ExitState, "%v", err)
+		}
+		fmt.Fprintf(stdout, "fleet: %s\n", onOff(cfg.Enabled, "enabled", "disabled"))
+		if cfg.Enabled {
+			st, err := fleet.EnsureServer(ctx, dir, incodaVersion())
+			if err != nil {
+				fmt.Fprintf(stderr, "fleet: server did not start: %v\n", err)
+				return nil
+			}
+			fmt.Fprintf(stdout, "fleet: listening on %s\n", strings.Join(st.Addrs, ", "))
+		} else {
+			if err := fleet.StopServer(ctx, dir); err != nil {
+				fmt.Fprintf(stderr, "fleet: server did not stop: %v\n", err)
+			}
+		}
+		return nil
+	case "remote":
+		if len(rest) != 1 || (rest[0] != "on" && rest[0] != "off") {
+			return usagef("fleet remote needs on or off")
+		}
+		cfg.RemoteControl = rest[0] == "on"
+		if err := fleet.SaveConfig(dir, cfg); err != nil {
+			return exitWith(ExitState, "%v", err)
+		}
+		fmt.Fprintf(stdout, "remote control: %s\n", onOff(cfg.RemoteControl, "on", "off"))
+		if cfg.RemoteControl {
+			fmt.Fprintln(stdout, "peers still need this instance's token (incoda fleet token) to send work here.")
+		}
+		return nil
+	case "discovery":
+		if len(rest) != 1 || (rest[0] != "on" && rest[0] != "off") {
+			return usagef("fleet discovery needs on or off")
+		}
+		cfg.SetDiscovery(rest[0] == "on")
+		if err := fleet.SaveConfig(dir, cfg); err != nil {
+			return exitWith(ExitState, "%v", err)
+		}
+		fmt.Fprintf(stdout, "tailscale discovery: %s\n", onOff(cfg.DiscoveryEnabled(), "on", "off"))
+		return nil
+	case "port":
+		if len(rest) != 1 {
+			return usagef("fleet port needs one number")
+		}
+		n, err := strconv.Atoi(rest[0])
+		if err != nil || n < 1 || n > 65535 {
+			return usagef("fleet port needs a number in 1-65535")
+		}
+		cfg.Port = n
+		if err := fleet.SaveConfig(dir, cfg); err != nil {
+			return exitWith(ExitState, "%v", err)
+		}
+		fmt.Fprintf(stdout, "fleet port: %d\n", n)
+		return nil
+	case "bind":
+		return fleetBind(dir, &cfg, rest, stdout)
+	case "add":
+		return fleetAdd(dir, &cfg, rest, stdout)
+	case "rm":
+		if len(rest) != 1 {
+			return usagef("fleet rm needs one peer name")
+		}
+		if !cfg.RemovePeer(rest[0]) {
+			return usagef("no manual peer named %q", rest[0])
+		}
+		if err := fleet.SaveConfig(dir, cfg); err != nil {
+			return exitWith(ExitState, "%v", err)
+		}
+		fmt.Fprintf(stdout, "removed manual peer %q\n", rest[0])
+		return nil
+	case "token":
+		tok, err := fleet.EnsureToken(dir)
+		if err != nil {
+			return exitWith(ExitState, "%v", err)
+		}
+		fmt.Fprintln(stdout, tok)
+		fmt.Fprintln(stderr, "copy this to the peer that should control this instance: incoda fleet add <name> <host> --token <token>")
+		return nil
+	case "start":
+		st, err := fleet.EnsureServer(ctx, dir, incodaVersion())
+		if errors.Is(err, fleet.ErrDisabled) {
+			return usagef("fleet is disabled; run: incoda fleet enable")
+		}
+		if err != nil {
+			return exitWith(ExitPeerUnreachable, "%v", err)
+		}
+		fmt.Fprintf(stdout, "fleet: listening on %s (pid %d)\n", strings.Join(st.Addrs, ", "), st.PID)
+		return nil
+	case "stop":
+		if err := fleet.StopServer(ctx, dir); err != nil {
+			return exitWith(ExitPeerUnreachable, "%v", err)
+		}
+		fmt.Fprintln(stdout, "fleet: stopped")
+		return nil
+	case "serve":
+		// Explicit foreground mode, useful under a supervisor. The normal
+		// path is the hidden command EnsureServer spawns.
+		ctx, stop := fleetContext()
+		defer stop()
+		return fleet.Serve(ctx, dir, incodaVersion(), stderr)
+	default:
+		return usagef("unknown fleet subcommand %q", sub)
+	}
+}
+
+func fleetStatus(ctx context.Context, dir string, cfg fleet.Config, stdout io.Writer) error {
+	fmt.Fprintf(stdout, "config: %s\n", fleet.ConfigPath(dir))
+	fmt.Fprintf(stdout, "fleet: %s\n", onOff(cfg.Enabled, "enabled", "disabled"))
+	fmt.Fprintf(stdout, "remote control: %s\n", onOff(cfg.RemoteControl, "on", "off"))
+	fmt.Fprintf(stdout, "tailscale discovery: %s\n", onOff(cfg.DiscoveryEnabled(), "on", "off"))
+	fmt.Fprintf(stdout, "port: %d\n", cfg.EffectivePort())
+	if len(cfg.Bind) > 0 {
+		fmt.Fprintf(stdout, "bind: %s (explicit)\n", strings.Join(cfg.Bind, ", "))
+	} else {
+		fmt.Fprintln(stdout, "bind: loopback + tailscale addresses")
+	}
+	fmt.Fprintf(stdout, "manual peers: %d\n", len(cfg.Peers))
+	if st, err := fleet.ReadServerState(dir); err == nil {
+		health, up := fleet.LocalHealth(ctx, dir)
+		state := "not answering"
+		if up {
+			state = "running"
+		}
+		fmt.Fprintf(stdout, "server: %s, pid %d, incoda %s, %s\n", state, st.PID, st.Version, strings.Join(st.Addrs, ", "))
+		if up && health.Name != "" {
+			fmt.Fprintf(stdout, "answers as: %s (remote control %s)\n", health.Name, onOff(health.RemoteControl, "on", "off"))
+		}
+	} else {
+		fmt.Fprintln(stdout, "server: not running")
+	}
+	if _, ok, _ := fleet.ReadToken(dir); ok {
+		fmt.Fprintln(stdout, "token: configured (incoda fleet token prints it)")
+	} else {
+		fmt.Fprintln(stdout, "token: not created yet (incoda fleet token)")
+	}
+	return nil
+}
+
+func fleetBind(dir string, cfg *fleet.Config, args []string, stdout io.Writer) error {
+	fs := newFlagSet("fleet bind", stdout)
+	clear := fs.Bool("clear", false, "return to the default bind (loopback + tailscale addresses)")
+	if err := fs.Parse(args); err != nil {
+		return &usageError{msg: "bad flags for fleet bind"}
+	}
+	if *clear {
+		cfg.Bind = nil
+	} else {
+		rest := fs.Args()
+		if len(rest) == 0 {
+			return usagef("fleet bind needs ADDR[,ADDR] or --clear")
+		}
+		var addrs []string
+		for _, a := range rest {
+			for _, part := range strings.Split(a, ",") {
+				part = strings.TrimSpace(part)
+				if part != "" {
+					addrs = append(addrs, part)
+				}
+			}
+		}
+		cfg.Bind = addrs
+	}
+	if err := fleet.SaveConfig(dir, *cfg); err != nil {
+		return exitWith(ExitState, "%v", err)
+	}
+	if len(cfg.Bind) == 0 {
+		fmt.Fprintln(stdout, "bind: loopback + tailscale addresses")
+	} else {
+		fmt.Fprintf(stdout, "bind: %s\n", strings.Join(cfg.Bind, ", "))
+		for _, b := range cfg.Bind {
+			host, _, _ := fleet.SplitAddress(b, cfg.EffectivePort())
+			if host == "0.0.0.0" || host == "::" {
+				fmt.Fprintln(stdout, "warning: a wildcard bind exposes the fleet port on every interface; the token crosses plaintext outside Tailscale")
+			}
+		}
+	}
+	return nil
+}
+
+func fleetAdd(dir string, cfg *fleet.Config, args []string, stdout io.Writer) error {
+	fs := newFlagSet("fleet add", stdout)
+	token := fs.String("token", "", "the peer's token, required for remote control")
+	portFlag := fs.Int("port", 0, "the peer's fleet port (defaults to this instance's port)")
+	// `incoda fleet add hermes 100.0.0.2 --token X` reads naturally; Go's
+	// flag package would treat everything after the host as positional.
+	rest := args
+	name, rawHost := "", ""
+	if len(rest) > 0 && !strings.HasPrefix(rest[0], "-") {
+		name, rest = strings.TrimSpace(rest[0]), rest[1:]
+	}
+	if len(rest) > 0 && !strings.HasPrefix(rest[0], "-") {
+		rawHost, rest = strings.TrimSpace(rest[0]), rest[1:]
+	}
+	if err := fs.Parse(rest); err != nil {
+		return &usageError{msg: "bad flags for fleet add"}
+	}
+	rest = fs.Args()
+	if name == "" && len(rest) > 0 {
+		name, rest = strings.TrimSpace(rest[0]), rest[1:]
+	}
+	if rawHost == "" && len(rest) > 0 {
+		rawHost, rest = strings.TrimSpace(rest[0]), rest[1:]
+	}
+	if len(rest) > 0 || name == "" || rawHost == "" {
+		return usagef("fleet add needs NAME and HOST[:PORT]")
+	}
+	host, port, err := fleet.SplitAddress(rawHost, 0)
+	if err != nil {
+		return usagef("peer address: %v", err)
+	}
+	if host == "" {
+		return usagef("peer address has no host")
+	}
+	if *portFlag != 0 {
+		port = *portFlag
+	}
+	if port == 0 {
+		port = cfg.EffectivePort()
+	}
+	cfg.AddPeer(fleet.Peer{Name: name, Host: host, Port: port, Token: strings.TrimSpace(*token)})
+	if err := fleet.SaveConfig(dir, *cfg); err != nil {
+		return exitWith(ExitState, "%v", err)
+	}
+	cred := "read-only until a token is added"
+	if strings.TrimSpace(*token) != "" {
+		cred = "token configured"
+	}
+	fmt.Fprintf(stdout, "peer %q at %s:%d (%s)\n", name, host, port, cred)
+	return nil
+}
+
+// cmdFleetServe is the hidden, detached server entry.
+func cmdFleetServe(stderr io.Writer) int {
+	dir, err := lane.StateDir()
+	if err != nil {
+		fmt.Fprintf(stderr, "incoda: cannot resolve state directory: %v\n", err)
+		return ExitState
+	}
+	ctx, stop := fleetContext()
+	defer stop()
+	if err := fleet.Serve(ctx, dir, incodaVersion(), stderr); err != nil {
+		if errors.Is(err, fleet.ErrDisabled) {
+			return ExitUsage
+		}
+		fmt.Fprintf(stderr, "incoda: fleet serve: %v\n", err)
+		return ExitState
+	}
+	return ExitOK
+}
+
+func incodaVersion() string {
+	v, _, _ := versionInfo()
+	return v
+}
+
+func fleetContext() (context.Context, context.CancelFunc) {
+	return signal.NotifyContext(context.Background(), interruptSignals()...)
+}
+
+// ensureFleetServer makes this instance visible while it is doing ordinary
+// work, when fleet is enabled. It is best-effort: a daemon that cannot start
+// must not fail a build, so the reason goes to stderr and the command runs.
+func ensureFleetServer(stderr io.Writer) {
+	dir, err := lane.StateDir()
+	if err != nil {
+		return
+	}
+	cfg, err := fleet.LoadConfig(dir)
+	if err != nil || !cfg.Enabled {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if _, err := fleet.EnsureServer(ctx, dir, incodaVersion()); err != nil {
+		fmt.Fprintf(stderr, "incoda: fleet: %v\n", err)
+	}
+}
+
+func onOff(v bool, yes, no string) string {
+	if v {
+		return yes
+	}
+	return no
+}

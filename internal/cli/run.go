@@ -18,6 +18,7 @@ import (
 	"github.com/deblasis/incoda/internal/child"
 	"github.com/deblasis/incoda/internal/colorize"
 	"github.com/deblasis/incoda/internal/fixline"
+	"github.com/deblasis/incoda/internal/fleet"
 	"github.com/deblasis/incoda/internal/held"
 	"github.com/deblasis/incoda/internal/joblog"
 	"github.com/deblasis/incoda/internal/jobstatus"
@@ -65,11 +66,14 @@ func cmdRun(args []string, _, stderr io.Writer) error {
 	pool := &poolsValue{}
 	fs.Var(pool, "pool", "take only these of each named project key's linked pools (comma-separated); on an unlinked key, a set equal to its suggestion becomes its first link")
 	fs.Var(pool, "pools", "alias of --pool")
+	on := fs.String("on", "", "dispatch to a discovered peer instead of running here")
+	remoteDir := fs.String("dir", "", "with --on: the working directory on the peer (absolute; required)")
 	pty := fs.Bool("pty", runtime.GOOS == "windows",
 		"run the job inside a Windows pseudo-console (ConPTY): the job sees a TTY, so it may colour its output, draw progress bars, or wait on a prompt where the pipe path would have failed fast; its merged output is teed to a per-job file readable live with `incoda attach --queue KEY --pid N`. Default ON on Windows; --pty=false runs the job on pipes")
 
 	fs.Usage = func() {
-		fmt.Fprintf(stderr, "usage: incoda run --queue KEY[,KEY...] [--pool P,P] [--slots N] [--exclusive] [--max-cpu PCT] [--idle-for DUR] [--max-run DUR] [--stall DUR] [--wait DUR] [--reason TEXT] [--owner WHO] [--pty=false] [--trust-tripwires] [--] <cmd...>\n\n")
+		fmt.Fprintf(stderr, "usage: incoda run --queue KEY[,KEY...] [--pool P,P] [--slots N] [--exclusive] [--max-cpu PCT] [--idle-for DUR] [--max-run DUR] [--stall DUR] [--wait DUR] [--reason TEXT] [--owner WHO] [--pty=false] [--trust-tripwires] [--] <cmd...>\n")
+		fmt.Fprintf(stderr, "       incoda run --on PEER --dir DIR <same flags> [--] <cmd...>\n\n")
 		fmt.Fprintf(stderr, "Runs without --max-cpu bypass the load gate entirely; a gated run shares its --wait budget between queueing and waiting for idle (expiry exits 121).\n")
 		fmt.Fprintf(stderr, "A job ended by --max-run exits 131 and one ended by --stall exits 132; the release line in lane.log records which limit fired.\n\n")
 		fs.PrintDefaults()
@@ -130,6 +134,52 @@ func cmdRun(args []string, _, stderr io.Writer) error {
 	if err != nil {
 		return err
 	}
+	if *on != "" {
+		if strings.TrimSpace(*remoteDir) == "" {
+			return usagef("run --on needs --dir: the working directory on the peer, absolute, e.g. --dir C:/builds/project")
+		}
+		ownerName := strings.TrimSpace(*owner)
+		if ownerName == "" {
+			ownerName = "fleet@" + fleet.HostName()
+		}
+		pTYGiven := false
+		fs.Visit(func(f *flag.Flag) {
+			if f.Name == "pty" {
+				pTYGiven = true
+			}
+		})
+		if pTYGiven {
+			return usagef("remote jobs run on pipes: --pty is a local-only flag")
+		}
+		params := remoteRunParams{
+			Peer: *on, Dir: *remoteDir, Keys: keys,
+			Slots: *slots, Exclusive: *exclusive,
+			Reason: *reason, Owner: ownerName, Command: argv,
+		}
+		if maxCPUGiven {
+			params.MaxCPUPct = *maxCPU
+			if idleFor.set {
+				params.IdleFor = idleFor.raw
+			}
+		}
+		if pool.set {
+			params.Pools = pool.keys
+		}
+		if wait.set {
+			params.Wait = wait.raw
+		}
+		if maxRun.set {
+			params.MaxRun = maxRun.String()
+		}
+		if stall.set {
+			params.Stall = stall.String()
+		}
+		return dispatchRemote(context.Background(), params, stderr, p)
+	}
+	if *remoteDir != "" {
+		return usagef("--dir is only meaningful with --on PEER")
+	}
+	ensureFleetServer(stderr)
 	chain := procinfo.ParentChain()
 	dir, reg, err := mutatingState(start, wait.d, *poll, chain, stderr)
 	if err != nil {

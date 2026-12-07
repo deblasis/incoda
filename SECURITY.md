@@ -33,6 +33,28 @@ The security boundary is the OS user. What is in scope:
   kind). The typed text never echoes into the job's log, and a refusal
   carries its reason back through the same request file.
 
+## Fleet
+
+Fleet is off by default. When enabled, the security boundary grows from the OS
+user to the tailnet, and these rules apply:
+
+- Reads are allowed from loopback, from a source `tailscale whois` confirms is
+  on the local tailnet, or with the instance's token. A tailnet member can
+  therefore read queue names, commands, reasons and owners. That is accepted.
+- Run and kill require the instance's `remote control` to be on **and** its
+  token. Tailnet membership alone never authorizes control.
+- The default listener binds loopback plus the machine's Tailscale addresses.
+  A wildcard bind is an explicit config edit and the CLI warns that the token
+  then crosses the network in plaintext outside Tailscale.
+- Tokens are 32 random bytes, stored 0600 in the per-user state directory, and
+  compared in constant time. They are never logged.
+- Peer responses are untrusted even over the tailnet: bodies are bounded,
+  redirects are refused, a read has a timeout, and every human-readable field
+  is escaped before the watch screen or CLI paints it.
+- A state directory's server carries a non-secret instance id, so autostart
+  and stop refuse to adopt another user's server on the same port. This is a
+  guard against accidents, not a claim of multi-user isolation.
+
 Out of scope: denial of service by a local user against their own machine
 (they have `kill`), and multi-user isolation on a shared host. State is
 per-user by design; two OS users on one machine get separate lanes and are

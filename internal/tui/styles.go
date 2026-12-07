@@ -32,6 +32,7 @@ type styles struct {
 	toastErr lipgloss.Style
 
 	badgeFree, badgeHeld, badgeExcl, badgeClosed, badgeWait lipgloss.Style
+	badgeLocal, badgeRemote                                 lipgloss.Style
 	gaugeFill, gaugeHot, gaugeEmpty                         lipgloss.Style
 	evAcquire, evEnqueue, evRelease, evBad, evConfig        lipgloss.Style
 }
@@ -68,6 +69,10 @@ func newStyles(dark bool) styles {
 	s.badgeExcl = badge.Background(s.rose)
 	s.badgeClosed = badge.Background(s.red).Foreground(lipgloss.Color("#FFFFFF"))
 	s.badgeWait = lipgloss.NewStyle().Foreground(s.gold).Bold(true)
+	// The source badge is deliberately louder than a queue state: which
+	// machine the numbers describe is the first thing a remote view must say.
+	s.badgeLocal = lipgloss.NewStyle().Bold(true).Padding(0, 1).Foreground(dark0).Background(s.green)
+	s.badgeRemote = lipgloss.NewStyle().Bold(true).Padding(0, 1).Foreground(dark0).Background(s.rose)
 
 	s.gaugeFill = lipgloss.NewStyle().Foreground(s.amber)
 	s.gaugeHot = lipgloss.NewStyle().Foreground(s.red)

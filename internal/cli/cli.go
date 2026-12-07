@@ -20,17 +20,19 @@ import (
 // documented here, in `incoda help`, and in the README, and they are part of the
 // interface: scripts may rely on them.
 const (
-	ExitOK            = 0
-	ExitUsage         = 120 // bad arguments, bad key, or a refused force-release
-	ExitTimeout       = 121 // --wait elapsed without a free slot
-	ExitState         = 122 // state directory or OS lock unusable
-	ExitSpawn         = 123 // the lane was acquired but the command could not start
-	ExitKilled        = 124 // the run was killed through the lane (`incoda kill`)
-	ExitKillPending   = 125 // kill: the participant did not acknowledge in time
-	ExitAnswerPending = 126 // answer: the run did not deliver the reply or refuse it in time
-	ExitInterrupt     = 130 // incoda itself was interrupted while queueing
-	ExitMaxRun        = 131 // run: the job held the lane past --max-run and was killed
-	ExitStall         = 132 // run: the job tree used no CPU time for --stall and was killed
+	ExitOK              = 0
+	ExitUsage           = 120 // bad arguments, bad key, or a refused force-release
+	ExitTimeout         = 121 // --wait elapsed without a free slot
+	ExitState           = 122 // state directory or OS lock unusable
+	ExitSpawn           = 123 // the lane was acquired but the command could not start
+	ExitKilled          = 124 // the run was killed through the lane (`incoda kill`)
+	ExitKillPending     = 125 // kill: the participant did not acknowledge in time
+	ExitAnswerPending   = 126 // answer: the run did not deliver the reply or refuse it in time
+	ExitInterrupt       = 130 // incoda itself was interrupted while queueing
+	ExitMaxRun          = 131 // run: the job held the lane past --max-run and was killed
+	ExitStall           = 132 // run: the job tree used no CPU time for --stall and was killed
+	ExitFleetRefused    = 133 // fleet: the peer refused control (disabled, missing or wrong token)
+	ExitPeerUnreachable = 134 // fleet: the peer did not answer
 )
 
 type usageError struct{ msg string }
@@ -45,13 +47,17 @@ const rootUsage = `incoda - keyed queueing for heavy processes (builds, GUI/UI t
 
 usage:
   incoda run --queue KEY[,KEY...] [--pool P,P] [--slots N] [--exclusive] [--max-cpu PCT] [--idle-for DUR] [--max-run DUR] [--stall DUR] [--wait DUR] [--reason TEXT] [--owner WHO] [--pty=false] [--] <cmd...>
+  incoda run --on PEER --dir DIR <same run flags> [--] <cmd...>
   incoda status [--queue KEY] [--all] [--json]
-  incoda watch [--queue KEY] [--interval 2s] [--once | --plain]
+  incoda peers [NAME] [--json] [--job ID]
+  incoda fleet status | enable | disable | remote on|off | discovery on|off | port N | bind ADDR[,ADDR] [--clear] | add NAME HOST[:PORT] [--token TOKEN] | rm NAME | token | start | stop
+  incoda watch [--queue KEY] [--peer NAME] [--interval 2s] [--once | --plain]
   incoda queues
   incoda config KEY [--slots N] [--description TEXT] [--require-reason] [--close MSG | --open] [--pool P,P [--replace] | --add-pool P,P | --remove-pool P,P | --unlink] [--quiet-machine[=false]] [--max-run DUR] [--stall DUR] [--wait DUR]
   incoda attach --queue KEY --pid N
   incoda answer --queue KEY --pid N --text TEXT [--owner WHO] [--raw] [--wait 10s]
   incoda kill --queue KEY --pid N --reason TEXT [--wait 5s] [--force]
+  incoda kill --on PEER --queue KEY --pid N --reason TEXT [--wait 5s] [--force]
   incoda force-release --queue KEY [--live]
   incoda pool add NAME [--slots N] [--description TEXT] [--wait DUR]
   incoda doctor [--rebuild-registry POOL,POOL... [--wait DUR]]
@@ -96,6 +102,8 @@ exit codes:
   131      run: the job held the lane past --max-run and was killed (stderr and the
            release line in lane.log say so)
   132      run: the job tree used no CPU time for --stall and was killed
+  133      fleet: the peer refused control (remote control disabled, missing or wrong token)
+  134      fleet: the peer did not answer (unreachable, timed out, or no fleet listener)
 
 run 'incoda <command> -h' for per-command flags.
 `
@@ -123,6 +131,14 @@ func Main(args []string, stdout, stderr io.Writer) int {
 		return child.Spin(rest)
 	case "status":
 		err = cmdStatus(rest, stdout, stderr)
+	case "peers":
+		err = cmdPeers(rest, stdout, stderr)
+	case "fleet":
+		err = cmdFleet(rest, stdout, stderr)
+	case "fleet-serve":
+		// Hidden: the detached server EnsureServer spawns. It is not a
+		// user command and is intentionally absent from usage.
+		return cmdFleetServe(stderr)
 	case "watch":
 		err = cmdWatch(rest, stdout, stderr)
 	case "queues":
