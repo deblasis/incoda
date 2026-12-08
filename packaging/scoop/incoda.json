@@ -7,11 +7,11 @@
   "architecture": {
     "64bit": {
       "url": "https://github.com/deblasis/incoda/releases/download/v0.15.1/incoda_windows_amd64.exe#/incoda.exe",
-      "hash": "b3f87103173654fc2fb98939dc9bbb24cd6ba57c4d2bb9308b1685ac350da9ab"
+      "hash": "ce7675fedba37428a0e99d7652d514f5fa820e21b8665edc2bc1b7ad021ae2d9"
     },
     "arm64": {
       "url": "https://github.com/deblasis/incoda/releases/download/v0.15.1/incoda_windows_arm64.exe#/incoda.exe",
-      "hash": "312b87ce099c552d86ed8141e8c4719b6c97d88d1a3503b35c34ef566686756b"
+      "hash": "4942808e2a0ba5288eebcb6075191f8517bd7d894892edfad6575987032a0dcd"
     }
   },
   "bin": "incoda.exe",

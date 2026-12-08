@@ -9,11 +9,11 @@ class Incoda < Formula
   on_macos do
     on_arm do
       url "https://github.com/deblasis/incoda/releases/download/v0.15.1/incoda_darwin_arm64"
-      sha256 "9bce387c4579ec9ec12d73793d5d4715593a7f97be3b2e8425f9c6774fbd2eed"
+      sha256 "7326247858dee4fbaf9f1f79b1216a0a47647602b787e3cca37b62874ed52cd0"
     end
     on_intel do
       url "https://github.com/deblasis/incoda/releases/download/v0.15.1/incoda_darwin_amd64"
-      sha256 "f1e4644e1fc480aca8a844b9dde1f9aed60ef08e1c148a3a41699adc4583cf03"
+      sha256 "66800df80c58c83d9d4612df347ccfa585064dc3bc764873a2bef7ea792c81c9"
     end
   end
 
