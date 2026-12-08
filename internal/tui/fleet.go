@@ -145,7 +145,20 @@ func (m Model) renderPick(w int) string {
 		trunc(st.title.Render("Switch instance")+st.dim.Render("  ·  enter to open, esc to stay"), w),
 		"",
 	}
-	const nameW, kindW, addrW = 24, 8, 26
+	const kindW = 8
+	// STATE is the load: memory and CPU, the two numbers a machine is chosen
+	// by. It is the last column, so a narrow terminal shortens the name and
+	// then the address rather than clip it; before this the cell was memory
+	// alone.
+	const stateW = 19 // "100% mem · 100% cpu"
+	nameW, addrW := 24, 26
+	fixed := func() int { return 2 + nameW + 1 + kindW + 1 + addrW + 1 + stateW }
+	for nameW > 12 && fixed() > w {
+		nameW--
+	}
+	for addrW > 14 && fixed() > w {
+		addrW--
+	}
 	// The header carries the same two-cell marker column as every row, or
 	// every column below it is shifted by two.
 	header = append(header, trunc("  "+
@@ -166,8 +179,15 @@ func (m Model) renderPick(w int) string {
 		state := "…"
 		if r := m.fleetOf(i); r != nil {
 			state = "ok"
+			var load []string
 			if r.Memory.HaveTotal {
-				state = fmt.Sprintf("%.0f%% mem", pctUsed(r.Memory))
+				load = append(load, fmt.Sprintf("%.0f%% mem", pctUsed(r.Memory)))
+			}
+			if r.CPU.HaveUsage {
+				load = append(load, fmt.Sprintf("%.0f%% cpu", r.CPU.UsagePct))
+			}
+			if len(load) > 0 {
+				state = strings.Join(load, " · ")
 			}
 		} else if m.fleetFailed[m.sourceKey(i)] {
 			state = "unreachable"
@@ -188,7 +208,7 @@ func (m Model) renderPick(w int) string {
 			padRight(trunc(s.Name, nameW), nameW)+" "+
 			padRight(kind, kindW)+" "+
 			st.dim.Render(padRight(addr, addrW))+" "+
-			trunc(state, 14), w)
+			trunc(state, stateW), w)
 		if i == m.pickSel {
 			line = st.selected.Render(padRight(trunc(stripANSI(line), w), w))
 		}

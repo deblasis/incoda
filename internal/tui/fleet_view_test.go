@@ -175,6 +175,35 @@ func TestPickFitsANarrowTerminal(t *testing.T) {
 	}
 }
 
+// The selector exists to choose a machine, and load is why a machine is
+// chosen: every row must show the peer's CPU next to its memory. Before this
+// guard the state cell was memory alone, so the selector answered half the
+// question.
+func TestPickShowsMemoryAndCPUForEveryNode(t *testing.T) {
+	m := threeNodes().model(t, 120)
+	m = deliver(m, key("p"))
+	out := stripANSI(m.render())
+	for _, want := range []string{
+		"80% mem", "16% cpu", // Ryzen9
+		"51% mem", "20% cpu", // RYZEN7PRO
+		"53% mem", "35% cpu", // ubuntuxps
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("the selector must show %q:\n%s", want, out)
+		}
+	}
+	// The CPU cell is the last column: a width that fits the row must not
+	// clip it, or the figure is there for nobody.
+	m = threeNodes().model(t, 80)
+	m = deliver(m, key("p"))
+	out = stripANSI(m.render())
+	for _, want := range []string{"16% cpu", "20% cpu", "35% cpu"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("width 80: the selector must still show %q:\n%s", want, out)
+		}
+	}
+}
+
 // The footer may promise only what the keys do. The wheel moves the cursor on
 // both new screens (they scroll now), and q returns to the screen that opened
 // them, so it must not be advertised as "quit".
