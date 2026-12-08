@@ -580,8 +580,15 @@ func TestFIFOOrder(t *testing.T) {
 	linkTestKeys(t, incoda, state, "fifo")
 	stamps := t.TempDir()
 
+	// The holder must outlive enrolment. The four waiters below are started
+	// one at a time, and each is confirmed through a status poll that is
+	// itself a process start; on a slow CI runner that takes longer than a
+	// few seconds. If the holder has left by then, the waiters are served
+	// instead of waiting, and the queue this test inspects is short. Ten
+	// seconds covered enrolment on the macOS runners where the old three
+	// seconds did not.
 	holder := exec.Command(incoda, "run", "--queue", "fifo", "--wait", "60s", "--poll", "50ms", "--quiet",
-		"--", stamp, filepath.Join(stamps, "holder.txt"), "holder", "3000")
+		"--", stamp, filepath.Join(stamps, "holder.txt"), "holder", "10000")
 	holder.Env = laneEnv(state)
 	if err := holder.Start(); err != nil {
 		t.Fatal(err)
