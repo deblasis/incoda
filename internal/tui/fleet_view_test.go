@@ -605,6 +605,32 @@ func TestFleetViewFitsANarrowTerminal(t *testing.T) {
 	}
 }
 
+// The CPU reading is why the fleet view is opened: the load each node is
+// under. A narrow terminal may cost pools, swap and length in the names, but
+// it must not clip the column that shows it. Before this guard the row was a
+// fixed 81 cells and the edge took the CPU value first, so a narrow window
+// showed memory and swap and no CPU at all.
+func TestFleetViewKeepsCPUOnANarrowTerminal(t *testing.T) {
+	for _, width := range []int{60, 70, 80} {
+		m := threeNodes().model(t, width)
+		m = deliver(m, key("o"))
+		out := stripANSI(m.render())
+		if !strings.Contains(out, "CPU") {
+			t.Errorf("width %d: the CPU column header is missing:\n%s", width, out)
+		}
+		for _, want := range []string{"16%", "20%", "35%"} {
+			if !strings.Contains(out, want) {
+				t.Errorf("width %d: the CPU reading %q is missing:\n%s", width, want, out)
+			}
+		}
+		for i, line := range strings.Split(out, "\n") {
+			if cells := lipgloss.Width(line); cells > width {
+				t.Errorf("width %d: line %d is %d cells: %q", width, i, cells, line)
+			}
+		}
+	}
+}
+
 // A name that is wider in cells than in runes must not shift the columns
 // after it. Both views cut the name to its column before padding it, and
 // that cut has to count cells: a rune-counted cut leaves the name one cell
