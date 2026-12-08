@@ -2,8 +2,11 @@ package cli
 
 import (
 	"os"
+	"os/exec"
+	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/deblasis/incoda/internal/rootguard"
 )
@@ -25,6 +28,20 @@ func init() {
 	}
 }
 
+// Guard-probe: with INCODA_GUARD_PROBE set, a launch that got past the guard
+// above records that it did and exits before any test runs. The test that
+// sets it launches this binary with no -test.* flag, so the guard alone
+// decides whether the marker appears: nothing else in the binary writes it.
+// Declared after the guard's init, so it runs after it.
+func init() {
+	out := os.Getenv("INCODA_GUARD_PROBE")
+	if out == "" {
+		return
+	}
+	_ = os.WriteFile(out, []byte("the suite was reached"), 0o600)
+	os.Exit(0)
+}
+
 func hasTestFlag() bool {
 	for _, a := range os.Args[1:] {
 		if strings.HasPrefix(a, "-test.") {
@@ -32,6 +49,26 @@ func hasTestFlag() bool {
 		}
 	}
 	return false
+}
+
+// The fork guard: a launch of this test binary with no -test.* flag must exit
+// at once and reach no test. The helper is given INCODA_GUARD_PROBE, so with
+// the guard removed this fails on the marker instead of running a suite.
+func TestABareLaunchExitsAtOnce(t *testing.T) {
+	out := filepath.Join(t.TempDir(), "reached")
+	cmd := exec.Command(os.Args[0])
+	cmd.Env = append(os.Environ(), "INCODA_GUARD_PROBE="+out)
+	cmd.Stdout, cmd.Stderr = nil, nil
+	start := time.Now()
+	if err := cmd.Run(); err != nil {
+		t.Fatalf("a bare launch must exit cleanly and at once, got %v", err)
+	}
+	if _, err := os.Stat(out); err == nil {
+		t.Fatal("the guard let a bare launch reach the suite")
+	}
+	if took := time.Since(start); took > 10*time.Second {
+		t.Fatalf("a bare launch took %s; the guard must exit at once", took)
+	}
 }
 
 // TestMain makes it impossible for a test in this package to remove a real

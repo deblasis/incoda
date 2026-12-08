@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"strings"
 	"syscall"
+	"time"
 )
 
 const (
@@ -189,6 +190,24 @@ var schtasks = func(args ...string) ([]byte, error) {
 	return exec.Command("schtasks.exe", args...).CombinedOutput()
 }
 
+// launchResidueGrace is how long a launcher's task and batch file are left
+// alone by a later start. A scheduler start younger than this may still be
+// about to run; its own server removes both when it starts, at any age, and a
+// start that is dead by then is swept on the one after.
+const launchResidueGrace = 2 * time.Minute
+
+// sweepStaleLaunchResidue removes what an earlier start left, unless the
+// batch file is young enough that the scheduler may still be about to run it.
+// Deleting a live start's task and batch is what made a slow scheduler's
+// start fail.
+func sweepStaleLaunchResidue(stateDir string) {
+	bat := filepath.Join(Dir(stateDir), "serve.cmd")
+	if st, err := os.Stat(bat); err == nil && time.Since(st.ModTime()) < launchResidueGrace {
+		return
+	}
+	_ = cleanLaunchResidue(stateDir, io.Discard)
+}
+
 // cleanLaunchResidue removes the scheduler task and batch file that a
 // scheduler start of this server leaves behind. It is idempotent: a direct
 // start never created them, and a task that does not exist is not an error.
@@ -201,19 +220,32 @@ func cleanLaunchResidue(stateDir string, stderr io.Writer) error {
 		}
 	}
 	bat := filepath.Join(Dir(stateDir), "serve.cmd")
-	if err := os.Remove(bat); err != nil && !errors.Is(err, os.ErrNotExist) {
-		return err
+	// cmd.exe can still hold the batch open for a moment after the task has
+	// finished, and a single os.Remove then fails with a sharing violation and
+	// leaves the file this is meant to remove. Retry briefly.
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		err := os.Remove(bat)
+		if err == nil || errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		if time.Now().After(deadline) {
+			return err
+		}
+		time.Sleep(50 * time.Millisecond)
 	}
-	return nil
 }
 
 // batchSafe reports whether a path is safe inside a double-quoted argument
 // of a cmd.exe batch file. A batch file has no general escaping: a double
 // quote would end the argument, a percent would be expanded as a variable,
-// and the rest could start a command or a redirection. incoda's own state
-// directory already refuses such names (lane.StateDir), and so does every
-// normal install path, so refusing them here costs nothing and removes the
-// whole question of batch quoting.
+// and the rest could start a command or a redirection.
+//
+// Non-ASCII is refused too. The batch is written as UTF-8 and cmd.exe reads
+// it in the console's OEM code page, so a path with a character outside
+// ASCII reaches the server as a different path: the scheduler start then
+// fails with "fleet is disabled", which names the wrong cause and is what a
+// non-ASCII profile directory used to meet. Refusing here names it.
 func batchSafe(path string) error {
 	if path == "" {
 		return errors.New("is empty")
@@ -225,6 +257,11 @@ func batchSafe(path string) error {
 	// quoted path uses forward slashes.
 	if strings.Contains(path, "/") {
 		return errors.New("uses '/' separators; a batch file needs backslashes")
+	}
+	for _, r := range path {
+		if r > 127 {
+			return errors.New("contains a non-ASCII character, which cmd.exe cannot carry through a batch file; set INCODA_DIR to an ASCII path")
+		}
 	}
 	return nil
 }

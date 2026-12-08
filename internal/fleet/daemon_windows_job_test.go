@@ -92,6 +92,20 @@ func init() {
 	}
 }
 
+// Guard-probe: with INCODA_GUARD_PROBE set, a launch that got past the guard
+// above records that it did and exits before any test runs. The test that
+// sets it launches this binary with no -test.* flag, so the guard alone
+// decides whether the marker appears: nothing else in the binary writes it.
+// Declared after the guard's init, so it runs after it.
+func init() {
+	out := os.Getenv("INCODA_GUARD_PROBE")
+	if out == "" {
+		return
+	}
+	_ = os.WriteFile(out, []byte("the suite was reached"), 0o600)
+	os.Exit(0)
+}
+
 // startParkedConsoleless starts this test binary again as the parked server,
 // with no console and its own process group, and returns without waiting.
 func startParkedConsoleless(marker string) error {
@@ -340,6 +354,13 @@ func TestInterruptedStartLeavesNoResidue(t *testing.T) {
 	t.Cleanup(func() {
 		_, _ = exec.Command("schtasks.exe", "/Delete", "/TN", task, "/F").CombinedOutput()
 	})
+	// The sweep leaves a residue that a live launcher may still be waiting
+	// on: it only removes one that cannot be live. Age this one past the
+	// grace, as an interrupted start's residue is by the next working day.
+	old := time.Now().Add(-launchResidueGrace - time.Minute)
+	if err := os.Chtimes(bat, old, old); err != nil {
+		t.Fatal(err)
+	}
 
 	if err := SaveConfig(dir, Config{Schema: Schema, Enabled: true, Port: 47941}); err != nil {
 		t.Fatal(err)
@@ -371,6 +392,9 @@ func runSessionJob(t *testing.T, dir string) *exec.Cmd {
 	if err := helper.Start(); err != nil {
 		t.Fatalf("start the session helper: %v", err)
 	}
+	// Whatever the test does, it must leave no task and no parked stand-in
+	// behind: a failed run did, twenty-nine times on one afternoon.
+	t.Cleanup(func() { reapLaunchResidue(dir) })
 	// Only a safety net: a test must end the session itself through
 	// endSession, before it checks that the server survived it.
 	t.Cleanup(func() { _ = helper.Process.Kill() })
@@ -384,7 +408,10 @@ func awaitServer(t *testing.T, dir string) {
 	t.Helper()
 	pid := filepath.Join(dir, "server.pid")
 	startErr := filepath.Join(dir, "start.err")
-	deadline := time.Now().Add(30 * time.Second)
+	// The scheduler has been measured at over a minute on a busy machine, and
+	// the launcher itself waits up to that long. A shorter deadline here reads
+	// a slow start as a failure and then leaves its task parked.
+	deadline := time.Now().Add(90 * time.Second)
 	for time.Now().Before(deadline) {
 		if b, err := os.ReadFile(startErr); err == nil {
 			t.Fatalf("the session helper could not start the server: %s", strings.TrimSpace(string(b)))

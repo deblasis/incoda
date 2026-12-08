@@ -32,3 +32,6 @@ func startDetached(build func() *exec.Cmd) (*exec.Cmd, func(), error) {
 // cleanLaunchResidue has nothing to do on Unix: setsid leaves no task and no
 // batch file behind.
 func cleanLaunchResidue(stateDir string, stderr io.Writer) error { return nil }
+
+// sweepStaleLaunchResidue has nothing to sweep on Unix.
+func sweepStaleLaunchResidue(stateDir string) {}

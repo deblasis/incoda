@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"net"
 	"os"
 	"os/exec"
@@ -88,7 +87,7 @@ func EnsureServer(ctx context.Context, stateDir, version string) (ServerState, e
 	// A residue that cannot be removed is reported in the server's log on
 	// the next start rather than refusing this one: a start that can work
 	// must still be tried.
-	_ = cleanLaunchResidue(stateDir, io.Discard)
+	sweepStaleLaunchResidue(stateDir)
 	// Before anything is spawned, find out what already answers where this
 	// server would listen. server.json is only a hint: a fresh state
 	// directory has none, and a stale one can name a port that another
@@ -134,20 +133,47 @@ func EnsureServer(ctx context.Context, stateDir, version string) (ServerState, e
 	if err != nil {
 		return ServerState{}, err
 	}
+	// One attempt's cause, written by the server process itself. The log is
+	// shared and append-only: its tail can hold an older run's refusal, and a
+	// refusal can scroll out of it. This file belongs to this attempt only.
+	_ = os.Remove(StartErrorPath(stateDir))
 	pid, wait, cleanup, err := launchServer(exe, stateDir, logf)
 	if err != nil {
 		return ServerState{}, fmt.Errorf("fleet: starting the server: %w", err)
 	}
-	// A scheduler start leaves a task and a batch file behind. They may only
-	// be removed once this function returns: before that the scheduler may
-	// not have opened the batch file yet. Every return below runs this.
+	// A scheduler start is the one with a task and a batch file to clean up.
+	// It is also the slow one: the Task Scheduler has been measured at over a
+	// minute on a busy machine, so it gets a longer wait than a direct spawn.
+	scheduled := cleanup != nil
+	budget := directStartWait
+	if scheduled {
+		budget = scheduledStartWait
+	}
+	// keepResidue stops the cleanup below from running when this call gives up
+	// on a scheduler start. The scheduler may still be about to run the task,
+	// and deleting it then is what made a slow scheduler's start fail. The
+	// server removes both when it starts; a later start sweeps any that stay
+	// stale, and only after launchResidueGrace.
+	keepResidue := false
 	defer func() {
-		if cleanup != nil {
+		if cleanup != nil && !keepResidue {
 			cleanup()
 		}
 	}()
+	// startCause is what a failed attempt left for the reason, if it left any.
+	startCause := func() string {
+		if b, rerr := os.ReadFile(StartErrorPath(stateDir)); rerr == nil {
+			if s := strings.TrimSpace(string(b)); s != "" {
+				return ": " + s
+			}
+		}
+		if s := strings.TrimSpace(logTail(LogPath(stateDir))); s != "" {
+			return ": " + s
+		}
+		return ""
+	}
 
-	waitUntil := time.Now().Add(8 * time.Second)
+	waitUntil := time.Now().Add(budget)
 	// A scheduler start is not our child: there is no exit to wait for and
 	// no pid of ours to match. Readiness then rests on the server publishing
 	// server.json and answering with this state directory's instance id
@@ -164,7 +190,7 @@ func EnsureServer(ctx context.Context, stateDir, version string) (ServerState, e
 		if wait != nil {
 			select {
 			case werr := <-exited:
-				return ServerState{}, noteStartFailure(stateDir, cfg, fmt.Errorf("fleet: server exited at startup (%v); see %s%s", exitText(werr), LogPath(stateDir), logTail(LogPath(stateDir))))
+				return ServerState{}, noteStartFailure(stateDir, cfg, fmt.Errorf("fleet: server exited at startup (%v)%s; see %s", exitText(werr), startCause(), LogPath(stateDir)))
 			default:
 			}
 		}
@@ -178,8 +204,9 @@ func EnsureServer(ctx context.Context, stateDir, version string) (ServerState, e
 		if wait != nil {
 			select {
 			case werr := <-exited:
-				return ServerState{}, noteStartFailure(stateDir, cfg, fmt.Errorf("fleet: server exited at startup (%v); see %s%s", exitText(werr), LogPath(stateDir), logTail(LogPath(stateDir))))
+				return ServerState{}, noteStartFailure(stateDir, cfg, fmt.Errorf("fleet: server exited at startup (%v)%s; see %s", exitText(werr), startCause(), LogPath(stateDir)))
 			case <-ctx.Done():
+				keepResidue = scheduled
 				return ServerState{}, ctx.Err()
 			case <-time.After(50 * time.Millisecond):
 				continue
@@ -187,12 +214,33 @@ func EnsureServer(ctx context.Context, stateDir, version string) (ServerState, e
 		}
 		select {
 		case <-ctx.Done():
+			keepResidue = scheduled
 			return ServerState{}, ctx.Err()
 		case <-time.After(50 * time.Millisecond):
 		}
 	}
-	return ServerState{}, noteStartFailure(stateDir, cfg, fmt.Errorf("fleet: server did not answer within 8s; see %s%s", LogPath(stateDir), logTail(LogPath(stateDir))))
+	keepResidue = scheduled
+	cause := startCause()
+	if scheduled {
+		if cause != "" {
+			return ServerState{}, noteStartFailureWith(stateDir, cfg,
+				fmt.Errorf("fleet: the scheduler's start failed%s; see %s", cause, LogPath(stateDir)), false)
+		}
+		return ServerState{}, noteStartFailureWith(stateDir, cfg,
+			fmt.Errorf("fleet: the scheduler did not start the server within %s; see %s (the task is left for the next start)", budget, LogPath(stateDir)), false)
+	}
+	return ServerState{}, noteStartFailure(stateDir, cfg, fmt.Errorf("fleet: server did not answer within %s%s; see %s", budget, cause, LogPath(stateDir)))
 }
+
+// directStartWait and scheduledStartWait bound how long a start may take to
+// publish itself. A direct spawn answers in well under a second. A scheduler
+// start waits on the Task Scheduler, which has been measured at over a minute
+// on a busy machine: the 8 seconds this route used to get made the fallback
+// give up while the scheduler was still about to run the task.
+var (
+	directStartWait    = 8 * time.Second
+	scheduledStartWait = 60 * time.Second
+)
 
 // launcher starts the detached server and returns its pid with a function
 // that waits for it to exit. Production is launchDetached; a test replaces
@@ -418,15 +466,46 @@ type startFailure struct {
 	Fingerprint string    `json:"fingerprint"`
 	At          time.Time `json:"at"`
 	Reason      string    `json:"reason"`
+	// Port says whether "fix the port" is the right advice when this failure
+	// is retold. A refusal that names its own remedy (start tailscale, or
+	// `incoda fleet bind`) sets it false; a bind that could not be made sets
+	// it true. It is a value rather than a substring test on the reason,
+	// which was wrong in both directions on the log tail it used to read.
+	Port bool `json:"port"`
 }
 
 func startFailurePath(stateDir string) string {
 	return filepath.Join(Dir(stateDir), "start-failed.json")
 }
 
-// noteStartFailure records why a spawn failed and returns the error.
+// StartErrorPath is where the server process writes the error that stopped
+// it, so the launcher can name this attempt's cause rather than guessing from
+// the shared, append-only server log.
+func StartErrorPath(stateDir string) string {
+	return filepath.Join(Dir(stateDir), "start-error.txt")
+}
+
+// selfNamedRemedies are the phrases with which a refusal names its own way
+// out. A reason that carries one keeps it and is retold without port advice.
+var selfNamedRemedies = []string{"incoda fleet bind", "start tailscale"}
+
+// noteStartFailure records why a spawn failed and returns the error. The port
+// remedy is assumed unless the reason names one of its own.
 func noteStartFailure(stateDir string, cfg Config, err error) error {
-	b, merr := json.Marshal(startFailure{Fingerprint: cfg.Fingerprint(), At: time.Now(), Reason: err.Error()})
+	port := true
+	for _, s := range selfNamedRemedies {
+		if strings.Contains(err.Error(), s) {
+			port = false
+			break
+		}
+	}
+	return noteStartFailureWith(stateDir, cfg, err, port)
+}
+
+// noteStartFailureWith records why a spawn failed, and whether the port
+// remedy fits it, and returns the error.
+func noteStartFailureWith(stateDir string, cfg Config, err error, port bool) error {
+	b, merr := json.Marshal(startFailure{Fingerprint: cfg.Fingerprint(), At: time.Now(), Reason: err.Error(), Port: port})
 	if merr != nil {
 		return err
 	}
@@ -452,15 +531,16 @@ func recentStartFailure(stateDir string, cfg Config) error {
 		clearStartFailure(stateDir)
 		return nil
 	}
-	// The remedy must fit the fault. A bind that could not be made is fixed
-	// with `fleet port`; a tailscale refusal already names its own remedy
-	// (`fleet bind`, or starting tailscale), and appending "fix the port" to
-	// it sends the user to the wrong subsystem for as long as the failure is
-	// remembered. A reason that names `incoda fleet` carries its own remedy.
-	if strings.Contains(f.Reason, "incoda fleet ") {
-		return fmt.Errorf("%s (not retried since a recent failure)", f.Reason)
+	// The remedy must fit the fault: a bind that could not be made is fixed
+	// with `fleet port`, and a refusal that names its own way out must not be
+	// retold with that advice. Which it is comes from the failure, not from
+	// reading the reason's text.
+	suffix := " (not retried since a recent failure"
+	if f.Port {
+		suffix += "; fix the port with: incoda fleet port N"
 	}
-	return fmt.Errorf("%s (not retried since a recent failure; fix the port with: incoda fleet port N)", f.Reason)
+	suffix += ")"
+	return fmt.Errorf("%s%s", f.Reason, suffix)
 }
 
 func clearStartFailure(stateDir string) { _ = os.Remove(startFailurePath(stateDir)) }

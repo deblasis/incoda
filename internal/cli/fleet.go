@@ -51,7 +51,11 @@ func cmdFleet(args []string, stdout, stderr io.Writer) error {
 	if err != nil {
 		return exitWith(ExitState, "%v", err)
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
+	// The scheduler route can take a minute to publish the server on a busy
+	// machine; a direct start answers in well under a second. The budget must
+	// outlive the launcher's own wait, or this cancels it and reports a
+	// timeout while the server is still coming up.
+	ctx, cancel := context.WithTimeout(context.Background(), 75*time.Second)
 	defer cancel()
 
 	switch sub {
@@ -370,6 +374,10 @@ func serveFleetIn(dir string, stderr io.Writer) int {
 	ctx, stop := fleetContext()
 	defer stop()
 	if err := fleet.Serve(ctx, dir, incodaVersion(), stderr); err != nil {
+		// Record this attempt's cause where the launcher reads it. The server
+		// log is shared and append-only, so its tail can hold an older run's
+		// refusal; this file belongs to this attempt.
+		_ = os.WriteFile(fleet.StartErrorPath(dir), []byte(err.Error()), 0o600)
 		if errors.Is(err, fleet.ErrDisabled) {
 			return ExitUsage
 		}
