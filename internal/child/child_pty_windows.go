@@ -28,10 +28,26 @@ import (
 // ClosePseudoConsole returns immediately and conhost's exit epilogue lands
 // at once, but conhost never exits while the master read end is open, so
 // EOF is not what ends the drain here; the quiesce cut is.
+//
+// Measured after that, peeking the master every 10 ms from the job's exit:
+// in five shapes of job (silent, one line, a burst, 100 KB, a sleep then a
+// burst) the write end was already gone at the first peek, 10 ms after the
+// exit, and the last byte was read 1 ms after it. The write-end-gone
+// answer is therefore available long before the window elapses; the drain
+// now polls for it and cuts the moment it sees it, while quiesceWindow
+// stays the fallback for a writer that holds its end open and stays
+// silent. Only the write-end-gone answer ends a drain early: a clean peek
+// proves the pipe empty now, not that a still-open writer has finished.
 const (
 	drainGrace    = 10 * time.Second
 	quiesceWindow = 3 * time.Second
 )
+
+// quiescePoll is how often a silent drain re-examines the pipe. The gate
+// fires by itself only once a window has elapsed, so without this a pipe
+// that closed 10 ms after the exit would still cost the whole window.
+// Small next to a process start, large enough not to be a busy loop.
+const quiescePoll = 25 * time.Millisecond
 
 // quietCutOK reports whether the master pipe may be cut with no in-band
 // marker. The peek has to prove the pipe empty, and it can give exactly
@@ -64,6 +80,23 @@ func quietCutOK(p *pty.Pty) bool {
 func peekVerdict(avail uint32, peekErr error) bool {
 	if peekErr == nil {
 		return avail == 0
+	}
+	return errors.Is(peekErr, windows.ERROR_BROKEN_PIPE) || errors.Is(peekErr, windows.ERROR_NO_DATA)
+}
+
+// quietCutFinal is the strict half of the gate: it authorizes a cut only
+// when the peek reports the write end gone, which proves nothing can ever
+// arrive again. A clean peek proves only that the pipe is empty at this
+// instant; a writer still holding its end can send more afterwards, so that
+// answer is left to the window, which is what makes silence meaningful.
+func quietCutFinal(p *pty.Pty) bool {
+	avail, err := p.BytesAvailable()
+	return peekFinalVerdict(avail, err)
+}
+
+func peekFinalVerdict(avail uint32, peekErr error) bool {
+	if peekErr == nil {
+		return false
 	}
 	return errors.Is(peekErr, windows.ERROR_BROKEN_PIPE) || errors.Is(peekErr, windows.ERROR_NO_DATA)
 }
@@ -263,6 +296,12 @@ func runPTY(argv []string, abort <-chan struct{}, opt Options) (Result, error) {
 	defer grace.Stop()
 	quiesce := time.NewTimer(quiesceWindow)
 	defer quiesce.Stop()
+	// The gate is also polled while the drain waits: once the last byte has
+	// been delivered it is the peek, not the clock, that decides, and a pipe
+	// whose write end is gone is final now. Waiting the window out for that
+	// is the cost this was measured to remove.
+	poll := time.NewTicker(quiescePoll)
+	defer poll.Stop()
 drain:
 	for {
 		select {
@@ -292,6 +331,17 @@ drain:
 			if opt.PTY.OnOutputCut != nil {
 				opt.PTY.OnOutputCut()
 			}
+			break drain
+		case <-poll.C:
+			// The pipe's write end is gone: nothing more can arrive, so the
+			// drain is over now rather than after the window. A peek that
+			// only proves the pipe empty keeps the drain alive, because a
+			// writer that still holds its end can send more.
+			if !quietCutFinal(p) {
+				continue
+			}
+			p.CloseReadEnd()
+			<-readDone
 			break drain
 		case <-quiesce.C:
 			// Silence with the job gone, and the pipe provably empty:
