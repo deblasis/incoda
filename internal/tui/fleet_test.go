@@ -32,7 +32,7 @@ func TestRemoteSourceIsLabelledAndReadOnly(t *testing.T) {
 		t.Fatalf("local header: %q", header)
 	}
 
-	m = press(m, "p")
+	m = toPeer(t, m) // local -> "peer-lab"
 	header = m.renderHeader(120)
 	if !strings.Contains(header, "REMOTE") || !strings.Contains(header, "peer-lab") {
 		t.Fatalf("remote header must name the instance: %q", header)
@@ -72,7 +72,11 @@ func TestStaleReportAfterSwitchIsIgnored(t *testing.T) {
 	m.width, m.height = 120, 40
 	mm, _ := m.Update(reportMsg{src: 0, rep: local})
 	m = mm.(Model)
-	m = press(m, "p", "p") // peer, then back to local: rep is cleared
+	// peer, then back to local: both switches clear the report.
+	m = toPeer(t, m)
+	mm, _ = m.Update(reportMsg{src: 1, rep: remote})
+	m = mm.(Model)
+	m = toSource(t, m, 0)
 	mm, _ = m.Update(reportMsg{src: 1, rep: remote})
 	m = mm.(Model)
 	if m.rep != nil {
@@ -82,3 +86,26 @@ func TestStaleReportAfterSwitchIsIgnored(t *testing.T) {
 		t.Fatalf("back on local, header says remote: %q", m.renderHeader(120))
 	}
 }
+
+// toSource does what a viewer does to reach source i: open the list with p,
+// move the cursor to it, press enter. It fails the test when the switch did
+// not happen: a test that hand-delivers a remote report would otherwise
+// assert against the local screen it still has, and pass.
+func toSource(t *testing.T, m Model, i int) Model {
+	t.Helper()
+	m = press(m, "p")
+	for m.pickSel < i {
+		m = press(m, "down")
+	}
+	for m.pickSel > i {
+		m = press(m, "up")
+	}
+	m = press(m, "enter")
+	if m.src != i {
+		t.Fatalf("the selector did not switch to source %d (on %d, screen %d)", i, m.src, m.screen)
+	}
+	return m
+}
+
+// toPeer switches to the first peer.
+func toPeer(t *testing.T, m Model) Model { return toSource(t, m, 1) }

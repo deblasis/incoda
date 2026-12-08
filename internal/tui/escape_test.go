@@ -69,7 +69,7 @@ func TestRemoteQueueKeyDoesNotEscapeStateDir(t *testing.T) {
 		Now: time.Now,
 	})
 	m.width, m.height = 120, 40
-	m = press(m, "p")
+	m = toPeer(t, m)
 	mm, _ := m.Update(reportMsg{src: 1, rep: fleet.SanitizeReport(hostileReport(outside))})
 	m = mm.(Model)
 	if len(m.rep.Queues) != 1 || m.rep.Queues[0].Key != "builds" {
@@ -105,7 +105,7 @@ func TestRemoteReportDisplayFieldsAreEscaped(t *testing.T) {
 		Now: time.Now,
 	})
 	m.width, m.height = 160, 50
-	m = press(m, "p")
+	m = toPeer(t, m)
 	mm, _ := m.Update(reportMsg{src: 1, rep: rep})
 	m = mm.(Model)
 	views := map[string]string{"overview": m.render()}
@@ -164,7 +164,7 @@ func TestRemoteSourceDoesNotReadLocalJobFiles(t *testing.T) {
 		Now: time.Now,
 	})
 	m.width, m.height = 120, 40
-	m = press(m, "p")
+	m = toPeer(t, m)
 	mm, _ := m.Update(reportMsg{src: 1, rep: fleet.SanitizeReport(rep)})
 	m = mm.(Model)
 	if len(m.status) != 0 {

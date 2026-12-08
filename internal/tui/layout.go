@@ -338,6 +338,10 @@ func (m Model) nudgeSelection(delta int) Model {
 		m.qsel += delta
 	case screenQueue:
 		m.psel += delta
+	case screenPeerPick, screenFleet:
+		// Both are scrolling lists now, so a mouse user with more entries
+		// than rows needs the wheel to reach the rest.
+		m.pickSel += delta
 	}
 	m.clamp()
 	return m
