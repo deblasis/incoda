@@ -108,3 +108,34 @@ func TestABareLaunchExitsAtOnce(t *testing.T) {
 		t.Fatalf("a bare launch took %s; the guard must exit at once", took)
 	}
 }
+
+// SEC-5-2: cmd.exe reads the UTF-8 batch in the console's code page, so a
+// non-ASCII path reaches the server as a different path. batchSafe refuses
+// that, and every character a batch line cannot carry.
+func TestBatchSafeRefusesWhatCmdExeCannotCarry(t *testing.T) {
+	if err := batchSafe(`C:\Users\A B\AppData\Local\incoda`); err != nil {
+		t.Fatalf("a plain ASCII path must be accepted: %v", err)
+	}
+	bad := []string{
+		"",
+		`C:\with"quote`,
+		`C:\with%percent`,
+		`C:\with&amp`,
+		`C:\with|pipe`,
+		`C:\with<lt`,
+		`C:\with>gt`,
+		`C:\with^caret`,
+		`C:\with!bang`,
+		`C:\with$dollar`,
+		"C:\\with\rreturn",
+		"C:\\with\nline",
+		`C:/forward`,
+		"C:\\with\xc3\xa9",
+		"C:\\with\xe6\x97\xa5",
+	}
+	for _, p := range bad {
+		if err := batchSafe(p); err == nil {
+			t.Errorf("must refuse %q", p)
+		}
+	}
+}

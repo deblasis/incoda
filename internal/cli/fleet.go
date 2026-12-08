@@ -51,11 +51,11 @@ func cmdFleet(args []string, stdout, stderr io.Writer) error {
 	if err != nil {
 		return exitWith(ExitState, "%v", err)
 	}
-	// The scheduler route can take a minute to publish the server on a busy
-	// machine; a direct start answers in well under a second. The budget must
-	// outlive the launcher's own wait, or this cancels it and reports a
-	// timeout while the server is still coming up.
-	ctx, cancel := context.WithTimeout(context.Background(), 75*time.Second)
+	// The launcher waits up to 90s for a scheduler start (the worst measured
+	// start took 66.4s on this machine); this context must outlive that wait,
+	// or it cancels it and reports a timeout while the server is still coming
+	// up. A direct start answers in well under a second either way.
+	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
 	defer cancel()
 
 	switch sub {

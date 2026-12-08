@@ -160,15 +160,15 @@ func EnsureServer(ctx context.Context, stateDir, version string) (ServerState, e
 			cleanup()
 		}
 	}()
-	// startCause is what a failed attempt left for the reason, if it left any.
+	// startCause is what this attempt left for the reason, if it left any. It
+	// is only the per-attempt file: the log is shared and append-only, so its
+	// tail can hold an older run's failure, which must not be retold as this
+	// one's cause. The error still points at the log for the full history.
 	startCause := func() string {
 		if b, rerr := os.ReadFile(StartErrorPath(stateDir)); rerr == nil {
 			if s := strings.TrimSpace(string(b)); s != "" {
 				return ": " + s
 			}
-		}
-		if s := strings.TrimSpace(logTail(LogPath(stateDir))); s != "" {
-			return ": " + s
 		}
 		return ""
 	}
@@ -234,12 +234,13 @@ func EnsureServer(ctx context.Context, stateDir, version string) (ServerState, e
 
 // directStartWait and scheduledStartWait bound how long a start may take to
 // publish itself. A direct spawn answers in well under a second. A scheduler
-// start waits on the Task Scheduler, which has been measured at over a minute
-// on a busy machine: the 8 seconds this route used to get made the fallback
+// start waits on the Task Scheduler: eight measured starts on this machine
+// took 22.8, 66.4, 66.2, 4.6, 4.6, 34.5, 29.4 and 19.8 seconds, so the budget
+// covers the worst of them with margin. The old 8 seconds made the fallback
 // give up while the scheduler was still about to run the task.
 var (
 	directStartWait    = 8 * time.Second
-	scheduledStartWait = 60 * time.Second
+	scheduledStartWait = 90 * time.Second
 )
 
 // launcher starts the detached server and returns its pid with a function
@@ -440,21 +441,6 @@ func shutdownWithin(ctx context.Context, addr string, d time.Duration) error {
 	c, cancel := context.WithTimeout(ctx, d)
 	defer cancel()
 	return NewClientURL("http://"+addr, "").Shutdown(c)
-}
-
-func logTail(path string) string {
-	b, err := os.ReadFile(path)
-	if err != nil {
-		return ""
-	}
-	lines := strings.Split(strings.TrimRight(string(b), "\n"), "\n")
-	if len(lines) > 20 {
-		lines = lines[len(lines)-20:]
-	}
-	if len(lines) == 1 && lines[0] == "" {
-		return ""
-	}
-	return "\n" + strings.Join(lines, "\n")
 }
 
 // startFailureTTL is how long a failed spawn is remembered. Long enough that

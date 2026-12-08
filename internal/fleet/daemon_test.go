@@ -519,3 +519,116 @@ func TestRememberedFailureRemedyFitsTheCause(t *testing.T) {
 		})
 	}
 }
+
+// JUDGE-5-1: the log is shared and append-only, so its tail can hold an older
+// run's failure. A scheduler that never started must be named as that, and
+// may point at the log, but must not quote what it finds there as this
+// attempt's cause.
+func TestSchedulerTimeoutDoesNotRetellAnOlderLogLine(t *testing.T) {
+	dir := t.TempDir()
+	if err := SaveConfig(dir, Config{Schema: Schema, Enabled: true, Port: freePort(t)}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := EnsureToken(dir); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(Dir(dir), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(LogPath(dir), []byte("an older start failed: AN OLDER FAILURE\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	savedLauncher, savedBudget := launcher, scheduledStartWait
+	t.Cleanup(func() { launcher, scheduledStartWait = savedLauncher, savedBudget })
+	scheduledStartWait = 300 * time.Millisecond
+	launcher = func(exe, stateDir string, logf *os.File) (int, func() error, func(), error) {
+		// The scheduler route: no child of ours, no wait channel, a cleanup.
+		return 0, nil, func() {}, nil
+	}
+	_, err := EnsureServer(context.Background(), dir, "test")
+	if err == nil {
+		t.Fatal("a scheduler that never started the server must be reported")
+	}
+	if strings.Contains(err.Error(), "AN OLDER FAILURE") {
+		t.Fatalf("an older log line must not be retold as this attempt's cause: %v", err)
+	}
+	if !strings.Contains(err.Error(), LogPath(dir)) {
+		t.Fatalf("the error must still point at the log: %v", err)
+	}
+}
+
+// The per-attempt start-error file is the cause a failed start reports, and
+// an older one is removed before the launch so a new failure is not retold
+// with what the last attempt left.
+func TestStartCauseIsTheAttemptsOwn(t *testing.T) {
+	dir := t.TempDir()
+	cfg := Config{Schema: Schema, Enabled: true, Port: freePort(t)}
+	if err := SaveConfig(dir, cfg); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := EnsureToken(dir); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(Dir(dir), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(StartErrorPath(dir), []byte("AN OLDER CAUSE"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	savedLauncher := launcher
+	t.Cleanup(func() { launcher = savedLauncher })
+	launcher = func(exe, stateDir string, logf *os.File) (int, func() error, func(), error) {
+		_ = os.WriteFile(StartErrorPath(stateDir), []byte("THIS ATTEMPT: bind refused"), 0o600)
+		return 0, func() error { return errors.New("exit 1") }, nil, nil
+	}
+	_, err := EnsureServer(context.Background(), dir, "test")
+	if err == nil {
+		t.Fatal("a server that exits at startup must be reported")
+	}
+	if !strings.Contains(err.Error(), "THIS ATTEMPT: bind refused") {
+		t.Fatalf("the server's own cause must be reported: %v", err)
+	}
+	if strings.Contains(err.Error(), "AN OLDER CAUSE") {
+		t.Fatalf("an older cause must not be retold: %v", err)
+	}
+}
+
+// With no cause from this attempt, an older start-error file must not be
+// retold: EnsureServer removes it before the launch.
+func TestAnOlderStartCauseIsNotRetold(t *testing.T) {
+	dir := t.TempDir()
+	if err := SaveConfig(dir, Config{Schema: Schema, Enabled: true, Port: freePort(t)}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := EnsureToken(dir); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(Dir(dir), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(StartErrorPath(dir), []byte("AN OLDER CAUSE"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	savedLauncher := launcher
+	t.Cleanup(func() { launcher = savedLauncher })
+	launcher = func(exe, stateDir string, logf *os.File) (int, func() error, func(), error) {
+		return 0, func() error { return errors.New("exit 1") }, nil, nil
+	}
+	_, err := EnsureServer(context.Background(), dir, "test")
+	if err == nil {
+		t.Fatal("a server that exits at startup must be reported")
+	}
+	if strings.Contains(err.Error(), "AN OLDER CAUSE") {
+		t.Fatalf("an older cause must not be retold: %v", err)
+	}
+}
+
+// JUDGE-5-2: the security seat measured scheduler starts of 22.8, 66.4, 66.2,
+// 4.6, 4.6, 34.5, 29.4 and 19.8 seconds on this machine. The budget must
+// cover the worst of them, or a start that is working is reported failed.
+func TestSchedulerBudgetCoversTheMeasuredWorstCase(t *testing.T) {
+	const measuredWorst = 66400 * time.Millisecond
+	if scheduledStartWait <= measuredWorst {
+		t.Fatalf("scheduledStartWait %s does not cover the measured worst start %s", scheduledStartWait, measuredWorst)
+	}
+}
