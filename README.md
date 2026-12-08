@@ -222,6 +222,28 @@ enabled. `fleet stop` says when nothing of this instance was listening rather
 than claiming a stop. Replacing `<state>/fleet/token` revokes the old token at
 once, with no restart; emptying the file refuses every token.
 
+**A start that would leave this machine unreachable is refused.** The listener
+binds loopback plus the machine's Tailscale addresses, so a server that came up
+on loopback alone would be up and invisible: `fleet status` would report it
+running and no peer could reach it. When Tailscale is installed but not
+answering, answers with no address for this machine (logged out, stopped, not
+up yet), or none of its addresses can be bound, the start fails instead, with
+the reason and the way out. Two cases are not failures: Tailscale not
+installed means loopback only, because fleet never requires it, and an explicit
+`fleet bind` is never second-guessed. `fleet start` exits `134` on a refused
+start, as on any other it could not make; the commands that start the listener
+as a side effect say why on stderr and then go on, so `incoda run` is not held
+up by a fleet problem. A failed start is remembered for two minutes so later
+commands do not each wait out the startup timeout, and it carries the remedy
+that fits its cause.
+
+On Windows the server outlives the session that started it. A start from
+inside a job that forbids breaking away (an OpenSSH session, a scheduled task,
+an agent shell) is handed to the Task Scheduler, which starts it outside that
+job. The server removes the task and the batch file it was started from, so
+an interrupted start leaves nothing scheduled behind; the next start sweeps
+anything an earlier one failed to remove.
+
 The first command that starts the listener says so on stderr, naming its
 addresses and `incoda fleet stop`. The listener then stays up, on the
 Tailscale interface too, until `fleet stop` or `fleet disable`; a read-only
