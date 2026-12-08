@@ -222,6 +222,32 @@ enabled. `fleet stop` says when nothing of this instance was listening rather
 than claiming a stop. Replacing `<state>/fleet/token` revokes the old token at
 once, with no restart; emptying the file refuses every token.
 
+**A start that would leave this machine unreachable is refused.** The listener
+binds loopback plus the machine's Tailscale addresses, so a server that came up
+on loopback alone would be up and invisible: `fleet status` would report it
+running and no peer could reach it. When Tailscale is installed but not
+answering, answers with no address for this machine (logged out, stopped, not
+up yet), or none of its addresses can be bound, the start fails instead, with
+the reason and the way out. Two cases are not failures: Tailscale not
+installed means loopback only, because fleet never requires it, and an explicit
+`fleet bind` is never second-guessed. `fleet start` exits `134` on a refused
+start, as on any other it could not make. The commands that start the listener
+as a side effect give the start up to ten seconds and then go on: a fleet
+problem can delay an ordinary command by that much, never stop it. When the
+start fails in that time the command prints the reason on stderr; when it is
+still pending the command prints only that the wait ran out, and the start
+carries on in the background until `fleet start` reports its outcome. A failed
+start is remembered for two minutes so later commands do not each wait out the
+startup timeout, and it carries the remedy that fits its cause.
+
+On Windows the server outlives the session that started it. A start from
+inside a job that forbids breaking away (an OpenSSH session, a scheduled task,
+an agent shell) is handed to the Task Scheduler, which starts it outside that
+job. The server removes the task and the batch file it was started from. A
+later start removes whatever an interrupted one left behind, unless that
+residue is under two minutes old: the scheduler may still be about to run it,
+and deleting a start in flight is what kept slow machines from ever starting.
+
 The first command that starts the listener says so on stderr, naming its
 addresses and `incoda fleet stop`. The listener then stays up, on the
 Tailscale interface too, until `fleet stop` or `fleet disable`; a read-only

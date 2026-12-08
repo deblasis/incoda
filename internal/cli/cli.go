@@ -139,7 +139,7 @@ func Main(args []string, stdout, stderr io.Writer) int {
 	case "fleet-serve":
 		// Hidden: the detached server EnsureServer spawns. It is not a
 		// user command and is intentionally absent from usage.
-		return cmdFleetServe(stderr)
+		return cmdFleetServe(rest, stderr)
 	case "watch":
 		err = cmdWatch(rest, stdout, stderr)
 	case "queues":

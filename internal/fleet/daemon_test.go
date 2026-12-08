@@ -263,6 +263,33 @@ func TestFailedStartIsRememberedUntilTheConfigChanges(t *testing.T) {
 	}
 }
 
+// A remembered failure offers the remedy that fits its cause. A tailscale
+// refusal names `fleet bind`; retelling it as "fix the port" for two minutes
+// sends the user to the wrong subsystem. A bind failure is still a port
+// problem and keeps the port remedy.
+func TestRememberedFailureNamesTheRemedyThatFits(t *testing.T) {
+	dir := t.TempDir()
+	cfg := Config{Schema: Schema, Enabled: true, Port: 47811}
+	tailscale := errors.New("fleet: server exited at startup (exit 1); tailscale is installed but did not answer; start tailscale, or name the addresses with: incoda fleet bind")
+	_ = noteStartFailure(dir, cfg, tailscale)
+	got := recentStartFailure(dir, cfg)
+	if got == nil {
+		t.Fatal("the failure must be remembered")
+	}
+	if strings.Contains(got.Error(), "fix the port") || strings.Contains(got.Error(), "fleet port") {
+		t.Fatalf("a tailscale refusal must not be retold as a port problem: %v", got)
+	}
+	if !strings.Contains(got.Error(), "fleet bind") {
+		t.Fatalf("the reason's own remedy must survive: %v", got)
+	}
+	clearStartFailure(dir)
+	port := errors.New("fleet: server exited at startup (exit 1); port taken")
+	_ = noteStartFailure(dir, cfg, port)
+	if got := recentStartFailure(dir, cfg); got == nil || !strings.Contains(got.Error(), "fleet port N") {
+		t.Fatalf("a bind failure keeps the port remedy: %v", got)
+	}
+}
+
 // An expired marker is not a blocker.
 func TestExpiredStartFailureIsForgotten(t *testing.T) {
 	dir := t.TempDir()
@@ -291,14 +318,14 @@ func fakeLauncher(t *testing.T, exitNow bool) *int {
 	t.Helper()
 	calls := 0
 	saved := launcher
-	launcher = func(exe, stateDir string, logf *os.File) (int, func() error, error) {
+	launcher = func(exe, stateDir string, logf *os.File) (int, func() error, func(), error) {
 		calls++
 		if exitNow {
 			// The shape of a spawn that could not bind: gone at once.
-			return 4242, func() error { return &exec.ExitError{} }, nil
+			return 4242, func() error { return &exec.ExitError{} }, nil, nil
 		}
 		// A server that never comes up and never exits.
-		return 4242, func() error { <-time.After(time.Hour); return nil }, nil
+		return 4242, func() error { <-time.After(time.Hour); return nil }, nil, nil
 	}
 	t.Cleanup(func() { launcher = saved })
 	return &calls
@@ -359,5 +386,249 @@ func TestEnsureServerRetriesAfterClearStartFailure(t *testing.T) {
 	}
 	if !strings.Contains(err.Error(), "exited at startup") {
 		t.Fatalf("the error must be the new attempt's: %v", err)
+	}
+}
+
+// freePort is a port nothing is listening on, for a config whose pre-spawn
+// probe must find nothing.
+func freePort(t *testing.T) int {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := ln.Addr().(*net.TCPAddr).Port
+	_ = ln.Close()
+	return p
+}
+
+// A scheduler start is not the launcher's child and can take a minute: the
+// wait must outlast the scheduler, not a fixed 8 seconds, and the task may
+// only be removed once the server has published itself.
+func TestScheduledStartWaitsForTheScheduler(t *testing.T) {
+	dir := t.TempDir()
+	if err := SaveConfig(dir, Config{Schema: Schema, Enabled: true, Port: freePort(t)}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := EnsureToken(dir); err != nil {
+		t.Fatal(err)
+	}
+	srv, _ := ownServer(t, dir)
+	_, sp, _ := net.SplitHostPort(srv.Listener.Addr().String())
+	sport, _ := strconv.Atoi(sp)
+	savedLauncher, savedBudget := launcher, scheduledStartWait
+	t.Cleanup(func() { launcher, scheduledStartWait = savedLauncher, savedBudget })
+	// The finding was an 8-second budget: a scheduler that answered after it
+	// was read as a failure. Publish past 9 seconds, with a budget above it.
+	scheduledStartWait = 15 * time.Second
+	cleanupRanAfterPublish := false
+	launcher = func(exe, stateDir string, logf *os.File) (int, func() error, func(), error) {
+		// The scheduler route: no child of ours, no wait channel, a cleanup.
+		return 0, nil, func() {
+			if _, err := os.Stat(ServerPath(dir)); err == nil {
+				cleanupRanAfterPublish = true
+			}
+		}, nil
+	}
+	go func() {
+		time.Sleep(9500 * time.Millisecond)
+		_ = WriteServerState(dir, ServerState{PID: 0, Version: "test", Addrs: []string{net.JoinHostPort("127.0.0.1", strconv.Itoa(sport))}})
+	}()
+	start := time.Now()
+	st, err := EnsureServer(context.Background(), dir, "test")
+	if err != nil {
+		t.Fatalf("a scheduler start that answers after the old 8s budget must succeed: %v", err)
+	}
+	if !st.StartedByThisCall {
+		t.Fatal("the wait found the server but did not report this call as its start")
+	}
+	if time.Since(start) < 9*time.Second {
+		t.Fatalf("the wait returned before the server published itself: %v", time.Since(start))
+	}
+	if !cleanupRanAfterPublish {
+		t.Fatal("the task must be removed after the server publishes, not before")
+	}
+}
+
+// When the scheduler never starts the server, the launcher must not delete
+// the task and batch file it may still be about to run, and must name the
+// scheduler rather than the port.
+func TestScheduledStartGivesUpWithoutDeleting(t *testing.T) {
+	dir := t.TempDir()
+	cfg := Config{Schema: Schema, Enabled: true, Port: freePort(t)}
+	if err := SaveConfig(dir, cfg); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := EnsureToken(dir); err != nil {
+		t.Fatal(err)
+	}
+	savedLauncher, savedBudget := launcher, scheduledStartWait
+	t.Cleanup(func() { launcher, scheduledStartWait = savedLauncher, savedBudget })
+	scheduledStartWait = 300 * time.Millisecond
+	cleaned := false
+	launcher = func(exe, stateDir string, logf *os.File) (int, func() error, func(), error) {
+		return 0, nil, func() { cleaned = true }, nil
+	}
+	_, err := EnsureServer(context.Background(), dir, "test")
+	if err == nil {
+		t.Fatal("a scheduler that never starts the server must be reported")
+	}
+	if !strings.Contains(err.Error(), "scheduler") {
+		t.Fatalf("the error must name the scheduler: %v", err)
+	}
+	if strings.Contains(err.Error(), "fix the port") {
+		t.Fatalf("a scheduler that did not start is not a port problem: %v", err)
+	}
+	if cleaned {
+		t.Fatal("the task was deleted while the scheduler could still be about to run it")
+	}
+	remembered := recentStartFailure(dir, cfg)
+	if remembered == nil {
+		t.Fatal("the failure must be remembered")
+	}
+	if strings.Contains(remembered.Error(), "fix the port") {
+		t.Fatalf("the remembered failure must not retell it as a port problem: %v", remembered)
+	}
+}
+
+// A remembered failure's remedy comes from the failure, not from reading the
+// reason's text: an older log line must not change the advice, and a refusal
+// that names its own way out must keep it.
+func TestRememberedFailureRemedyFitsTheCause(t *testing.T) {
+	cases := []struct {
+		name   string
+		reason string
+		port   bool
+	}{
+		{"a bind that could not be made", "fleet: server exited at startup (exit 1): fleet: listen 127.0.0.1:47811: bind: Only one usage of each socket address is normally permitted", true},
+		{"a disabled line from an older run in the same log", "fleet: server exited at startup (exit 1): fleet is disabled on this instance (enable it with: incoda fleet enable)", true},
+		{"a tailscale refusal", "fleet: server exited at startup (exit 1): tailscale is installed but did not answer; start tailscale, or name the addresses with: incoda fleet bind", false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			cfg := Config{Schema: Schema, Enabled: true, Port: 47999}
+			noteStartFailure(dir, cfg, errors.New(tc.reason))
+			got := recentStartFailure(dir, cfg)
+			if got == nil {
+				t.Fatal("the failure must be remembered")
+			}
+			if strings.Contains(got.Error(), "fix the port") != tc.port {
+				t.Fatalf("port advice %v, want %v: %v", !tc.port, tc.port, got)
+			}
+		})
+	}
+}
+
+// JUDGE-5-1: the log is shared and append-only, so its tail can hold an older
+// run's failure. A scheduler that never started must be named as that, and
+// may point at the log, but must not quote what it finds there as this
+// attempt's cause.
+func TestSchedulerTimeoutDoesNotRetellAnOlderLogLine(t *testing.T) {
+	dir := t.TempDir()
+	if err := SaveConfig(dir, Config{Schema: Schema, Enabled: true, Port: freePort(t)}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := EnsureToken(dir); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(Dir(dir), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(LogPath(dir), []byte("an older start failed: AN OLDER FAILURE\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	savedLauncher, savedBudget := launcher, scheduledStartWait
+	t.Cleanup(func() { launcher, scheduledStartWait = savedLauncher, savedBudget })
+	scheduledStartWait = 300 * time.Millisecond
+	launcher = func(exe, stateDir string, logf *os.File) (int, func() error, func(), error) {
+		// The scheduler route: no child of ours, no wait channel, a cleanup.
+		return 0, nil, func() {}, nil
+	}
+	_, err := EnsureServer(context.Background(), dir, "test")
+	if err == nil {
+		t.Fatal("a scheduler that never started the server must be reported")
+	}
+	if strings.Contains(err.Error(), "AN OLDER FAILURE") {
+		t.Fatalf("an older log line must not be retold as this attempt's cause: %v", err)
+	}
+	if !strings.Contains(err.Error(), LogPath(dir)) {
+		t.Fatalf("the error must still point at the log: %v", err)
+	}
+}
+
+// The per-attempt start-error file is the cause a failed start reports, and
+// an older one is removed before the launch so a new failure is not retold
+// with what the last attempt left.
+func TestStartCauseIsTheAttemptsOwn(t *testing.T) {
+	dir := t.TempDir()
+	cfg := Config{Schema: Schema, Enabled: true, Port: freePort(t)}
+	if err := SaveConfig(dir, cfg); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := EnsureToken(dir); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(Dir(dir), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(StartErrorPath(dir), []byte("AN OLDER CAUSE"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	savedLauncher := launcher
+	t.Cleanup(func() { launcher = savedLauncher })
+	launcher = func(exe, stateDir string, logf *os.File) (int, func() error, func(), error) {
+		_ = os.WriteFile(StartErrorPath(stateDir), []byte("THIS ATTEMPT: bind refused"), 0o600)
+		return 0, func() error { return errors.New("exit 1") }, nil, nil
+	}
+	_, err := EnsureServer(context.Background(), dir, "test")
+	if err == nil {
+		t.Fatal("a server that exits at startup must be reported")
+	}
+	if !strings.Contains(err.Error(), "THIS ATTEMPT: bind refused") {
+		t.Fatalf("the server's own cause must be reported: %v", err)
+	}
+	if strings.Contains(err.Error(), "AN OLDER CAUSE") {
+		t.Fatalf("an older cause must not be retold: %v", err)
+	}
+}
+
+// With no cause from this attempt, an older start-error file must not be
+// retold: EnsureServer removes it before the launch.
+func TestAnOlderStartCauseIsNotRetold(t *testing.T) {
+	dir := t.TempDir()
+	if err := SaveConfig(dir, Config{Schema: Schema, Enabled: true, Port: freePort(t)}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := EnsureToken(dir); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(Dir(dir), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(StartErrorPath(dir), []byte("AN OLDER CAUSE"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	savedLauncher := launcher
+	t.Cleanup(func() { launcher = savedLauncher })
+	launcher = func(exe, stateDir string, logf *os.File) (int, func() error, func(), error) {
+		return 0, func() error { return errors.New("exit 1") }, nil, nil
+	}
+	_, err := EnsureServer(context.Background(), dir, "test")
+	if err == nil {
+		t.Fatal("a server that exits at startup must be reported")
+	}
+	if strings.Contains(err.Error(), "AN OLDER CAUSE") {
+		t.Fatalf("an older cause must not be retold: %v", err)
+	}
+}
+
+// JUDGE-5-2: the security seat measured scheduler starts of 22.8, 66.4, 66.2,
+// 4.6, 4.6, 34.5, 29.4 and 19.8 seconds on this machine. The budget must
+// cover the worst of them, or a start that is working is reported failed.
+func TestSchedulerBudgetCoversTheMeasuredWorstCase(t *testing.T) {
+	const measuredWorst = 66400 * time.Millisecond
+	if scheduledStartWait <= measuredWorst {
+		t.Fatalf("scheduledStartWait %s does not cover the measured worst start %s", scheduledStartWait, measuredWorst)
 	}
 }
