@@ -47,7 +47,18 @@ func TestStateDirResolvesRelativePaths(t *testing.T) {
 	if err != nil {
 		t.Fatalf("relative path refused: %v", err)
 	}
-	if want, _ := filepath.Abs(base); got != want {
+	// Both sides are compared with symlinks resolved. StateDir does not
+	// resolve them, and on macOS the temp directory is reached through one
+	// (/var is a link to /private/var), so comparing the raw strings failed
+	// there while the path was resolved exactly as intended.
+	want, err := filepath.EvalSymlinks(base)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, err = filepath.EvalSymlinks(got); err != nil {
+		t.Fatal(err)
+	}
+	if got != want {
 		t.Fatalf("StateDir(..) = %q, want %q", got, want)
 	}
 }
