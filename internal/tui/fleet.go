@@ -275,12 +275,42 @@ func pinnedScroll(header, rows, footer []string, sel, height int) []string {
 // column is dropped and a note says so. No line may run past the edge.
 func (m Model) renderFleet(w int) string {
 	st := m.st
-	// Column widths. Memory and swap are "used/total"; CPU is a bar plus a
-	// percentage. Pools summarise how many are held.
-	const nameW, kindW, memW, swapW, cpuW = 22, 8, 17, 11, 16
+	// Column widths. Memory and CPU are what a load view is for, so they are
+	// the last to give way: a narrow terminal first loses the pools, then
+	// length in the node name, then the swap figure. Before this order the row
+	// was a fixed 81 cells and the edge clipped the CPU reading first.
+	const kindW, swapW = 8, 11
 	const marker, gut = 2, 1
-	fixed := marker + nameW + gut + kindW + gut + memW + gut + swapW + gut + cpuW + gut
-	poolW := w - fixed - 1 // one cell clear of the edge
+	nameW, memW, cpuW := 22, 17, 16
+	showSwap := true
+	fixed := func() int {
+		n := marker + nameW + gut + kindW + gut + memW + gut + cpuW + gut
+		if showSwap {
+			n += swapW + gut
+		}
+		return n
+	}
+	for nameW > 8 && fixed() > w {
+		nameW--
+	}
+	if fixed() > w {
+		showSwap = false
+	}
+	// Grow the name back into whatever dropping swap freed, then let the
+	// remaining columns pay at widths below the row's floor.
+	for nameW < 22 && fixed() <= w {
+		nameW++
+	}
+	for nameW > 6 && fixed() > w {
+		nameW--
+	}
+	for cpuW > 12 && fixed() > w {
+		cpuW--
+	}
+	for memW > 13 && fixed() > w {
+		memW--
+	}
+	poolW := w - fixed() - 1 // one cell clear of the edge
 	showPools := poolW >= 10
 	if showPools {
 		poolW = min(poolW, 34)
@@ -291,8 +321,11 @@ func (m Model) renderFleet(w int) string {
 		"",
 	}
 	hdr := "  " + padRight("NODE", nameW) + " " +
-		padRight("KIND", kindW) + " " + padRight("MEMORY", memW) + " " +
-		padRight("SWAP", swapW) + " " + padRight("CPU", cpuW)
+		padRight("KIND", kindW) + " " + padRight("MEMORY", memW) + " "
+	if showSwap {
+		hdr += padRight("SWAP", swapW) + " "
+	}
+	hdr += padRight("CPU", cpuW)
 	if showPools {
 		hdr += " " + "POOLS"
 	}
@@ -317,9 +350,11 @@ func (m Model) renderFleet(w int) string {
 		line := mark +
 			padRight(trunc(s.Name, nameW), nameW) + " " +
 			padRight(trunc(kind, kindW), kindW) + " " +
-			padRight(trunc(mem, memW), memW) + " " +
-			padRight(trunc(swap, swapW), swapW) + " " +
-			padRight(trunc(cpu, cpuW), cpuW)
+			padRight(trunc(mem, memW), memW) + " "
+		if showSwap {
+			line += padRight(trunc(swap, swapW), swapW) + " "
+		}
+		line += padRight(trunc(cpu, cpuW), cpuW)
 		if showPools {
 			pools := "-"
 			if r != nil {
@@ -337,8 +372,8 @@ func (m Model) renderFleet(w int) string {
 
 	// The notes and the total stay put below the rows.
 	var footer []string
-	if !showPools {
-		footer = append(footer, "", st.dim.Render(trunc("pools are hidden on a terminal this narrow; widen the window to see them", w)))
+	if !showPools || !showSwap {
+		footer = append(footer, "", st.dim.Render(trunc("some columns are hidden on a terminal this narrow; widen the window to see them", w)))
 	}
 	// A total line, so the fleet reads as one machine made of parts.
 	tot, haveTot := m.fleetTotal()
