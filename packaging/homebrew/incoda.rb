@@ -2,18 +2,18 @@
 class Incoda < Formula
   desc "Keyed, machine-local job lane for builds, tests and AI-agent fleets"
   homepage "https://github.com/deblasis/incoda"
-  version "0.14.0"
+  version "0.15.1"
   license "MIT"
   depends_on :macos
 
   on_macos do
     on_arm do
-      url "https://github.com/deblasis/incoda/releases/download/v0.14.0/incoda_darwin_arm64"
-      sha256 "617bae683cac0225313b6c5545f138df5e9a7c91e2a79590ab13d31fe2d57a3b"
+      url "https://github.com/deblasis/incoda/releases/download/v0.15.1/incoda_darwin_arm64"
+      sha256 "9bce387c4579ec9ec12d73793d5d4715593a7f97be3b2e8425f9c6774fbd2eed"
     end
     on_intel do
-      url "https://github.com/deblasis/incoda/releases/download/v0.14.0/incoda_darwin_amd64"
-      sha256 "90053c01e2d933b3c9adcf4f97706d6361fdf13aaab691615438b0d8483b6f7e"
+      url "https://github.com/deblasis/incoda/releases/download/v0.15.1/incoda_darwin_amd64"
+      sha256 "f1e4644e1fc480aca8a844b9dde1f9aed60ef08e1c148a3a41699adc4583cf03"
     end
   end
 
