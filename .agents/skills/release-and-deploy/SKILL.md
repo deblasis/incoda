@@ -132,11 +132,36 @@ this machine; give its operator the command instead.
 Both scripts refuse a binary whose hash is not in the release's
 `SHA256SUMS`.
 
-**The scripts keep no backup.** `install.ps1` copies over the old file. If
-`incoda.exe` is locked by a running `incoda` the copy fails and nothing was
-installed: stop `incoda watch` and the fleet server first
-(`incoda fleet stop`), and start them again after. To keep the previous
-binary, copy it aside before running the script.
+**The scripts keep no backup.** `install.ps1` copies over the old file. To
+keep the previous binary, copy it aside before running the script.
+
+**A running `incoda.exe` cannot be replaced on Windows.** The copy fails
+with "being used by another process" and nothing is installed. Find what
+holds it first, and stop each by pid after confirming it is the installed
+binary:
+
+```
+Get-CimInstance Win32_Process | Where-Object { $_.ExecutablePath -like '*Programs\incoda\incoda.exe' }
+```
+
+On a machine with the fleet enabled that is the fleet server
+(`incoda.exe fleet-serve`) and any `incoda watch`. They belong to the
+person at that machine: say which were stopped. Start the server again
+with `incoda fleet start`; a watch screen is interactive and cannot be
+reopened from a script.
+
+**Use PowerShell 7 for the script when it is launched from another
+shell.** Windows PowerShell 5.1 started from a shell that carries
+PowerShell 7's `PSModulePath` cannot load its own modules, and
+`Get-FileHash` is "not recognized". The script then stops at
+verification and installs nothing. The same script under `pwsh` runs:
+
+```
+pwsh -NoProfile -ExecutionPolicy Bypass -Command "& ([scriptblock]::Create((irm https://raw.githubusercontent.com/deblasis/incoda/main/install.ps1))) -Version <TAG>"
+```
+
+Passing `-Version <TAG>` after `iex` hands it to PowerShell, not to the
+script; the form above is the one that pins a version.
 
 **Confirm on every machine.** `incoda version` must report the new tag and
 the new commit, and `incoda peers` must show it for each row. A machine
