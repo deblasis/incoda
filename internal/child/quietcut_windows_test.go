@@ -146,3 +146,34 @@ func TestPeekVerdict(t *testing.T) {
 		})
 	}
 }
+
+// TestPeekFinalVerdict pins the strict half used by the drain's early cut:
+// only the write-end-gone answers end a drain before the window, because
+// only they prove nothing can ever arrive again. A clean peek with zero
+// bytes proves the pipe empty at that instant and nothing more, which is
+// the answer a drain must not take as final while a writer may still hold
+// its end. A mutation that made this accept the clean-empty arm would cut
+// the tail off a slow writer silently, and the pipe-backed guards above
+// would not see it.
+func TestPeekFinalVerdict(t *testing.T) {
+	cases := []struct {
+		name  string
+		avail uint32
+		err   error
+		want  bool
+	}{
+		{"a clean empty pipe is not final", 0, nil, false},
+		{"a clean pipe with pending bytes is not final", 18, nil, false},
+		{"broken pipe is final", 0, windows.ERROR_BROKEN_PIPE, true},
+		{"no-data pipe is final", 0, windows.ERROR_NO_DATA, true},
+		{"a busy pipe is not final", 0, windows.ERROR_PIPE_BUSY, false},
+		{"an unknown error is not final", 0, errors.New("device gone"), false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := peekFinalVerdict(tc.avail, tc.err); got != tc.want {
+				t.Fatalf("peekFinalVerdict(%d, %v) = %v, want %v", tc.avail, tc.err, got, tc.want)
+			}
+		})
+	}
+}
