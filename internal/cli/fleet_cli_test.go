@@ -737,10 +737,10 @@ func TestFleetServeBuildsAConsolelessServer(t *testing.T) {
 	if built.Stdin != nil {
 		t.Fatal("the server must not inherit a console's standard input")
 	}
-	// The command carries the consoleless, own-process-group start.
-	if built.SysProcAttr == nil || built.SysProcAttr.CreationFlags&0x00000008 == 0 {
-		t.Fatalf("the server must be started detached from any console, got %+v", built.SysProcAttr)
-	}
+	// The command carries the consoleless, own-process-group start. Which
+	// field of SysProcAttr carries it depends on the OS, and each field
+	// exists only there, so the assertion lives per platform.
+	assertStartedDetached(t, built)
 }
 
 // The usage branch: an argument without a value is refused by name, and
