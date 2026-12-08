@@ -231,18 +231,22 @@ up yet), or none of its addresses can be bound, the start fails instead, with
 the reason and the way out. Two cases are not failures: Tailscale not
 installed means loopback only, because fleet never requires it, and an explicit
 `fleet bind` is never second-guessed. `fleet start` exits `134` on a refused
-start, as on any other it could not make; the commands that start the listener
-as a side effect say why on stderr and then go on, so `incoda run` is not held
-up by a fleet problem. A failed start is remembered for two minutes so later
-commands do not each wait out the startup timeout, and it carries the remedy
-that fits its cause.
+start, as on any other it could not make. The commands that start the listener
+as a side effect give the start up to ten seconds and then go on: a fleet
+problem can delay an ordinary command by that much, never stop it. When the
+start fails in that time the command prints the reason on stderr; when it is
+still pending the command prints only that the wait ran out, and the start
+carries on in the background until `fleet start` reports its outcome. A failed
+start is remembered for two minutes so later commands do not each wait out the
+startup timeout, and it carries the remedy that fits its cause.
 
 On Windows the server outlives the session that started it. A start from
 inside a job that forbids breaking away (an OpenSSH session, a scheduled task,
 an agent shell) is handed to the Task Scheduler, which starts it outside that
-job. The server removes the task and the batch file it was started from, so
-an interrupted start leaves nothing scheduled behind; the next start sweeps
-anything an earlier one failed to remove.
+job. The server removes the task and the batch file it was started from. A
+later start removes whatever an interrupted one left behind, unless that
+residue is under two minutes old: the scheduler may still be about to run it,
+and deleting a start in flight is what kept slow machines from ever starting.
 
 The first command that starts the listener says so on stderr, naming its
 addresses and `incoda fleet stop`. The listener then stays up, on the
