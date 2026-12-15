@@ -81,11 +81,19 @@ func TailnetWhois(ctx context.Context, ip string) bool {
 	}
 	ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel()
-	out, err := exec.CommandContext(ctx, bin, "whois", "--json", ip).Output()
+	out, err := whoisCommand(ctx, bin, ip).Output()
 	if err != nil {
 		return false
 	}
 	return ParseWhois(out)
+}
+
+// whoisCommand builds the `tailscale whois` call. The fleet server runs without
+// a console, so the child must not be given one (see hideConsole).
+func whoisCommand(ctx context.Context, bin, ip string) *exec.Cmd {
+	cmd := exec.CommandContext(ctx, bin, "whois", "--json", ip)
+	hideConsole(cmd)
+	return cmd
 }
 
 // ParseWhois accepts the daemon's answer as either a numeric node ID (the

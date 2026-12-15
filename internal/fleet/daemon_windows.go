@@ -187,7 +187,16 @@ func startViaScheduler(cmd *exec.Cmd) (cleanup func(), err error) {
 // schtasks runs the Task Scheduler's command-line tool. It is a variable so a
 // test can record what the launcher asks for without creating a task.
 var schtasks = func(args ...string) ([]byte, error) {
-	return exec.Command("schtasks.exe", args...).CombinedOutput()
+	return schtasksCommand(args...).CombinedOutput()
+}
+
+// schtasksCommand builds an schtasks call. The server itself (cleanLaunchResidue,
+// sweepStaleLaunchResidue) runs schtasks while detached, without a console, so
+// the child must not be given one (see hideConsole).
+func schtasksCommand(args ...string) *exec.Cmd {
+	cmd := exec.Command("schtasks.exe", args...)
+	hideConsole(cmd)
+	return cmd
 }
 
 // launchResidueGrace is how long a launcher's task and batch file are left
@@ -213,7 +222,7 @@ func sweepStaleLaunchResidue(stateDir string) {
 // start never created them, and a task that does not exist is not an error.
 func cleanLaunchResidue(stateDir string, stderr io.Writer) error {
 	task := schedulerTaskName(stateDir)
-	if out, err := exec.Command("schtasks.exe", "/Delete", "/TN", task, "/F").CombinedOutput(); err != nil {
+	if out, err := schtasksCommand("/Delete", "/TN", task, "/F").CombinedOutput(); err != nil {
 		// "cannot find the file" is the normal answer for a direct start.
 		if !strings.Contains(strings.ToLower(string(out)), "cannot find") {
 			fmt.Fprintf(stderr, "fleet: schtasks /Delete %s: %v: %s\n", task, err, strings.TrimSpace(string(out)))
