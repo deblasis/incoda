@@ -119,13 +119,20 @@ func TailnetStatus(ctx context.Context) (Tailnet, error) {
 	}
 	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, bin, "status", "--json")
-	cmd.Stderr = nil
-	b, err := cmd.Output()
+	b, err := tailnetStatusCommand(ctx, bin).Output()
 	if err != nil {
 		return Tailnet{}, fmt.Errorf("tailscale status: %w", err)
 	}
 	return ParseTailnetStatus(b)
+}
+
+// tailnetStatusCommand builds the `tailscale status` call. The fleet server
+// runs without a console, so the child must not be given one (see hideConsole).
+func tailnetStatusCommand(ctx context.Context, bin string) *exec.Cmd {
+	cmd := exec.CommandContext(ctx, bin, "status", "--json")
+	cmd.Stderr = nil
+	hideConsole(cmd)
+	return cmd
 }
 
 // tailscaleBinary finds the client without relying on the shell's PATH alone.

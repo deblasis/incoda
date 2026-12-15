@@ -168,6 +168,15 @@ func runArgv(req RunRequest) ([]string, error) {
 	return argv, nil
 }
 
+// killCommand builds the `incoda kill` call the server makes for a remote
+// kill. The server has no console, so the child must not get one (see
+// hideConsole).
+func killCommand(ctx context.Context, exe string, argv []string) *exec.Cmd {
+	cmd := exec.CommandContext(ctx, exe, argv...)
+	hideConsole(cmd)
+	return cmd
+}
+
 // Kill implements Runner by spawning `incoda kill` and passing its exit code
 // through. A refusal (no such participant, remote kill timing out) is a
 // result, not a transport error.
@@ -184,7 +193,7 @@ func (r *ExecRunner) Kill(req KillRequest) (KillResult, error) {
 	// answer (125) back to the controller instead of being cut off here.
 	ctx, cancel := context.WithTimeout(context.Background(), MaxRemoteKillWait+5*time.Second)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, r.Exe, argv...)
+	cmd := killCommand(ctx, r.Exe, argv)
 	cmd.Dir = r.StateDir
 	cmd.Env = append(scrubEnv(r.env()), "INCODA_DIR="+r.StateDir)
 	out, err := cmd.CombinedOutput()
